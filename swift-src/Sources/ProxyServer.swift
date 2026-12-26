@@ -215,7 +215,7 @@ private func relay(_ first: Int32, _ second: Int32) {
 private func copyFD(_ source: Int32, _ destination: Int32) {
     var buffer = [UInt8](repeating: 0, count: 32_768)
     while true {
-        let count = recv(source, &buffer, buffer.count, 0)
+        let count = buffer.withUnsafeMutableBytes { recv(source, $0.baseAddress, $0.count, 0) }
         if count <= 0 { break }
         var offset = 0
         while offset < count {
@@ -227,7 +227,7 @@ private func copyFD(_ source: Int32, _ destination: Int32) {
 }
 
 private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
-    data.withUnsafeBytes { raw in
+    return data.withUnsafeBytes { raw in
         guard let base = raw.baseAddress else { return true }
         var offset = 0
         while offset < data.count {

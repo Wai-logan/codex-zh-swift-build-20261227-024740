@@ -443,10 +443,11 @@ private func fixedLabel(_ text: String, frame: NSRect, size: CGFloat, color: NSC
 }
 
 private func imageView(symbol: String, color: NSColor, size: CGFloat) -> NSImageView {
-    let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)??
+    let base = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ??
         NSImage(systemSymbolName: "app.fill", accessibilityDescription: nil)!
+    let configuration = NSImage.SymbolConfiguration(pointSize: size, weight: .medium)
+    let image = base.withSymbolConfiguration(configuration) ?? base
     let view = NSImageView(image: image)
     view.contentTintColor = color
-    view.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: size, weight: .medium)
     return view
 }

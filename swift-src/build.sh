@@ -19,7 +19,7 @@ build_arch() {
   mkdir -p "$macos" "$resources"
 
   echo "Compiling $label ($target)"
-  swiftc -O -whole-module-optimization \
+  swiftc -swift-version 5 -O -whole-module-optimization \
     -target "$target" \
     -framework AppKit -framework Foundation \
     "$ROOT"/Sources/*.swift \
