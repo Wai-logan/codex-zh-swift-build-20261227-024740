@@ -1,0 +1,56 @@
+name: Build native macOS Swift app
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "swift-src/**"
+      - "mac-src/AppIcon.icns"
+      - ".github/workflows/build-macos-swift.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Native Swift arm64 + Intel
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Swift and Xcode versions
+        run: |
+          swiftc --version
+          xcodebuild -version
+
+      - name: Build arm64 and Intel apps
+        run: bash swift-src/build.sh
+
+      - name: Verify architectures and signatures
+        run: |
+          set -euo pipefail
+          file dist/swift/Codex-ZH-Swift-arm64.app/Contents/MacOS/codex-zh
+          file dist/swift/Codex-ZH-Swift-x64.app/Contents/MacOS/codex-zh
+          codesign --verify --deep --strict --verbose=2 dist/swift/Codex-ZH-Swift-arm64.app
+          codesign --verify --deep --strict --verbose=2 dist/swift/Codex-ZH-Swift-x64.app
+          ls -lh dist/swift
+
+      - name: Upload arm64 DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Codex-ZH-Swift-macOS-arm64
+          path: |
+            dist/swift/Codex-ZH-Swift-arm64.dmg
+            dist/swift/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload Intel DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: Codex-ZH-Swift-macOS-x64
+          path: |
+            dist/swift/Codex-ZH-Swift-x64.dmg
+            dist/swift/SHA256SUMS.txt
+          if-no-files-found: error

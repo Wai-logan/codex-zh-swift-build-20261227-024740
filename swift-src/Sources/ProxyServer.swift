@@ -1,0 +1,396 @@
+import Foundation
+import Darwin
+
+private let targetHost = "ab.chatgpt.com"
+
+func runBridgeWorker() {
+    signal(SIGPIPE, SIG_IGN)
+    guard let state = BridgeStore.readState() else { return }
+    let server = socket(AF_INET, SOCK_STREAM, 0)
+    guard server >= 0 else { return }
+    var yes: Int32 = 1
+    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = in_port_t(state.port).bigEndian
+    address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let bound = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(server, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bound == 0, listen(server, 32) == 0 else {
+        close(server)
+        return
+    }
+    while true {
+        var clientAddress = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let client = withUnsafeMutablePointer(to: &clientAddress) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(server, $0, &length) }
+        }
+        if client < 0 { continue }
+        DispatchQueue.global(qos: .userInitiated).async {
+            handleProxyClient(client, state: state)
+        }
+    }
+}
+
+private func handleProxyClient(_ client: Int32, state: BridgeState) {
+    defer { close(client) }
+    guard let head = readHTTPHead(fd: client, limit: 65_536),
+          let first = head.components(separatedBy: "\r\n").first else { return }
+    let parts = first.split(separator: " ").map(String.init)
+    guard parts.count >= 2 else { return }
+    if parts[0].upperCased() == "CONNECT" {
+        let authority = parts[1]
+        guard let colon = authority.lastIndex(of: ":"), let port = Int(authority[authority.index(after: colon)...]) else { return }
+        let host = String(authority[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if host.lowercased() == targetHost && port == 443 {
+            handleLocalizedTarget(client: client, state: state)
+        } else {
+            tunnelConnection(client: client, host: host, port: port, state: state)
+        }
+    } else {
+        handlePlainHTTP(client: client, head: head, state: state)
+    }
+}
+
+private func handleLocalizedTarget(client: Int32, state: BridgeState) {
+    guard sendAll(client, Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8)) else { return }
+    guard FileManager.default.fileExists(atPath: MacPaths.leafCertificateURL.path),
+          FileManager.default.fileExists(atPath: MacPaths.leafKeyURL.path) else { return }
+
+    let port = temporaryPort()
+    let server = Process()
+    let serverInput = Pipe()
+    let serverOutput = Pipe()
+    let serverError = Pipe()
+    server.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+    server.arguments = [
+        "s_server", "-quiet", "-accept", "127.0.0.1:\(port)",
+        "-cert", MacPaths.leafCertificateURL.path, "-key", MacPaths.leafKeyURL.path,
+        "-no_ticket", "-naccept", "1"
+    ]
+    server.standardInput = serverInput
+    server.standardOutput = serverOutput
+    server.standardError = serverError
+    do { try server.run() } catch { return }
+    guard let internalFD = connectWithRetry(host: "127.0.0.1", port: port, attempts: 80) else {
+        server.terminate()
+        return
+    }
+    defer { close(internalFD) }
+    let relayGroup = DispatchGroup()
+    relayGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        copyFD(client, internalFD)
+        relayGroup.leave()
+    }
+    relayGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        copyFD(internalFD, client)
+        relayGroup.leave()
+    }
+
+    let upstream = Process()
+    let upstreamInput = Pipe()
+    let upstreamOutput = Pipe()
+    let upstreamError = Pipe()
+    upstream.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+    var upstreamArguments = [
+        "s_client", "-quiet", "-connect", "\(state.upstreamPort > 0 ? state.upstreamHost : targetHost):\(state.upstreamPort > 0 ? state.upstreamPort : 443)",
+        "-servername", targetHost, "-verify_return_error", "-CAfile", "/etc/ssl/cert.pem"
+    ]
+    if state.upstreamPort > 0 {
+        upstreamArguments += ["-proxy", "\(state.upstreamHost):\(state.upstreamPort)"]
+    }
+    upstream.arguments = upstreamArguments
+    upstream.standardInput = upstreamInput
+    upstream.standardOutput = upstreamOutput
+    upstream.standardError = upstreamError
+    do { try upstream.run() } catch {
+        serverInput.fileHandleForWriting.closeFile()
+        server.terminate()
+        return
+    }
+
+    defer {
+        serverInput.fileHandleForWriting.closeFile()
+        upstreamInput.fileHandleForWriting.closeFile()
+        if upstream.isRunning { upstream.terminate() }
+        if server.isRunning { server.terminate() }
+    }
+
+    guard let requestHead = readHTTPHead(handle: serverOutput.fileHandleForReading, limit: 131_072),
+          let firstLine = requestHead.components(separatedBy: "\r\n").first else { return }
+    let requestParts = firstLine.split(separator: " ").map(String.init)
+    guard requestParts.count >= 3 else { return }
+    let contentLength = headerValue(requestHead, "Content-Length").flatMap(Int.init) ?? 0
+    let requestBody = contentLength > 0
+        ? serverOutput.fileHandleForReading.readData(ofLength: contentLength) : Data()
+    let rewrittenRequest = rewriteRequest(requestHead, bodyCount: requestBody.count)
+    upstreamInput.fileHandleForWriting.write(Data(rewrittenRequest.utf8))
+    if !requestBody.isEmpty { upstreamInput.fileHandleForWriting.write(requestBody) }
+
+    let upstreamData = upstreamOutput.fileHandleForReading.readDataToEndOfFile()
+    let response = rewriteResponse(upstreamData, path: requestParts[1])
+    serverInput.fileHandleForWriting.write(response)
+    serverInput.fileHandleForWriting.closeFile()
+    upstreamInput.fileHandleForWriting.closeFile()
+    _ = relayGroup.wait(timeout: .now() + 3)
+}
+
+private func tunnelConnection(client: Int32, host: String, port: Int, state: BridgeState) {
+    guard let remote = openTunnel(host: host, port: port, state: state) else {
+        _ = sendAll(client, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
+        return
+    }
+    defer { close(remote) }
+    guard sendAll(client, Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8)) else { return }
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        copyFD(client, remote)
+        shutdown(remote, SHUT_WR)
+        group.leave()
+    }
+    copyFD(remote, client)
+    shutdown(client, SHUT_WR)
+    _ = group.wait(timeout: .now() + 30)
+}
+
+private func handlePlainHTTP(client: Int32, head: String, state: BridgeState) {
+    if state.upstreamPort > 0, let proxy = connectTCP(host: state.upstreamHost, port: state.upstreamPort) {
+        defer { close(proxy) }
+        _ = sendAll(proxy, Data(head.utf8))
+        relay(proxy, client)
+        return
+    }
+    guard let first = head.components(separatedBy: "\r\n").first else { return }
+    let parts = first.split(separator: " ").map(String.init)
+    guard parts.count >= 3, let url = URL(string: parts[1]), let host = url.host, let port = url.port ?? (url.scheme == "https" ? 443 : 80),
+          let remote = connectTCP(host: host, port: port) else {
+        _ = sendAll(client, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
+        return
+    }
+    defer { close(remote) }
+    let path = url.path.isEmpty ? "/" : url.path
+    let query = url.query.map { "?" + $0 } ?? ""
+    var lines = head.components(separatedBy: "\r\n")
+    lines[0] = "\(parts[0]) \(path)\(query) \(parts[2])"
+    lines.removeAll { $0.lowercased().hasPrefix("proxy-connection:") }
+    _ = sendAll(remote, Data(lines.joined(separator: "\r\n").utf8))
+    relay(remote, client)
+}
+
+private func openTunnel(host: String, port: Int, state: BridgeState) -> Int32? {
+    if state.upstreamPort > 0 {
+        guard let proxy = connectTCP(host: state.upstreamHost, port: state.upstreamPort) else { return nil }
+        let request = "CONNECT \(host):\(port) HTTP/1.1\r\nHost: \(host):\(port)\r\n\r\n"
+        guard sendAll(proxy, Data(request.utf8)), let response = readHTTPHead(fd: proxy, limit: 32_768),
+              response.contains(" 200") else {
+            close(proxy)
+            return nil
+        }
+        return proxy
+    }
+    return connectTCP(host: host, port: port)
+}
+
+private func relay(_ first: Int32, _ second: Int32) {
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        copyFD(first, second)
+        shutdown(second, SHUT_WR)
+        group.leave()
+    }
+    copyFD(second, first)
+    shutdown(first, SHUT_WR)
+    _ = group.wait(timeout: .now() + 30)
+}
+
+private func copyFD(_ source: Int32, _ destination: Int32) {
+    var buffer = [UInt8](repeating: 0, count: 32_768)
+    while true {
+        let count = recv(source, &buffer, buffer.count, 0)
+        if count <= 0 { break }
+        var offset = 0
+        while offset < count {
+            let sent = buffer[offset...].withUnsafeBytes { send(destination, $0.baseAddress, count - offset, 0) }
+            if sent <= 0 { return }
+            offset += sent
+        }
+    }
+}
+
+private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
+    data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return true }
+        var offset = 0
+        while offset < data.count {
+            let sent = send(fd, base.advanced(by: offset), data.count - offset, 0)
+            if sent <= 0 { return false }
+            offset += sent
+        }
+        return true
+    }
+}
+
+private func readHTTPHead(fd: Int32, limit: Int) -> String? {
+    var data = Data()
+    while data.count < limit {
+        var byte: UInt8 = 0
+        let count = recv(fd, &byte, 1, 0)
+        if count <= 0 { break }
+        data.append(byte)
+        if data.count >= 4 && data.suffix(4) == Data([13, 10, 13, 10]) { break }
+    }
+    return data.isEmpty ? nil : String(data: data, encoding: .utf8)
+}
+
+private func readHTTPHead(handle: FileHandle, limit: Int) -> String? {
+    var data = Data()
+    while data.count < limit {
+        let chunk = handle.readData(ofLength: 1)
+        if chunk.isEmpty { break }
+        data.append(chunk)
+        if data.count >= 4 && data.suffix(4) == Data([13, 10, 13, 10]) { break }
+    }
+    return data.isEmpty ? nil : String(data: data, encoding: .utf8)
+}
+
+private func rewriteRequest(_ head: String, bodyCount: Int) -> String {
+    var lines = head.components(separatedBy: "\r\n").filter { !$0.isEmpty }
+    guard !lines.isEmpty else { return head }
+    lines.removeAll {
+        let lower = $0.lowercased()
+        return lower.hasPrefix("accept-encoding:") || lower.hasPrefix("connection:") ||
+            lower.hasPrefix("proxy-connection:") || lower.hasPrefix("content-length:") ||
+            lower.hasPrefix("transfer-encoding:")
+    }
+    lines.append("Accept-Encoding: identity")
+    lines.append("Connection: close")
+    lines.append("Content-Length: \(bodyCount)")
+    return lines.joined(separator: "\r\n") + "\r\n\r\n"
+}
+
+private func rewriteResponse(_ data: Data, path: String) -> Data {
+    guard let range = data.range(of: Data([13, 10, 13, 10])) else {
+        return Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    let headData = data[..<range.lowerBound]
+    var body = Data(data[range.upperBound...])
+    let head = String(data: headData, encoding: .utf8) ?? ""
+    var lines = head.components(separatedBy: "\r\n").filter { !$0.isEmpty }
+    let statusLine = lines.first ?? "HTTP/1.1 502 Bad Gateway"
+    if let transfer = headerValue(head, "Transfer-Encoding"), transfer.lowercased().contains("chunked") {
+        body = dechunk(body)
+    }
+    if path.hasPrefix("/v1/initialize"), var json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+        var layers = json["layer_configs"] as? [String: Any] ?? [:]
+        layers["72216192"] = [
+            "name": "72216192", "rule_id": "default", "id_type": "userID", "group_name": "default",
+            "value": ["enable_i18n": true, "locale_source": "IDE"],
+            "explicit_parameters": ["enable_i18n", "locale_source"], "is_user_in_experiment": false
+        ]
+        json["layer_configs"] = layers
+        json["has_updates"] = true
+        if let changed = try? JSONSerialization.data(withJSONObject: json) { body = changed }
+    }
+    lines.removeAll {
+        let lower = $0.lowercased()
+        return lower.hasPrefix("content-length:") || lower.hasPrefix("transfer-encoding:") ||
+            lower.hasPrefix("content-encoding:") || lower.hasPrefix("connection:")
+    }
+    lines.append("Content-Length: \(body.count)")
+    lines.append("Connection: close")
+    var output = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+    output.append(body)
+    return output
+}
+
+private func headerValue(_ head: String, _ name: String) -> String? {
+    for line in head.components(separatedBy: "\r\n") {
+        if let colon = line.firstIndex(of: ":") {
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+            if key == name.lowercased() {
+                return String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+    }
+    return nil
+}
+
+private func dechunk(_ data: Data) -> Data {
+    var input = Array(data)
+    var output = Data()
+    var index = 0
+    while index < input.count {
+        var line = Data()
+        while index < input.count {
+            let byte = input[index]
+            index += 1
+            if byte == 10 {
+                if line.last == 13 { line.removeLast() }
+                break
+            }
+            line.append(byte)
+        }
+        guard let text = String(data: line, encoding: .ascii) else { break }
+        let sizeText = text.split(separator: ";").first.map(String.init) ?? ""
+        guard let size = Int(sizeText, radix: 16), size >= 0 else { break }
+        if size == 0 { break }
+        guard index + size <= input.count else { break }
+        output.append(contentsOf: input[index..<(index + size)])
+        index += size + 2
+    }
+    return output
+}
+
+private func temporaryPort() -> Int {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    defer { close(fd) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = 0
+    address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    _ = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+    }
+    return Int(UInt16(bigEndian: address.sin_port))
+}
+
+private func connectWithRetry(host: String, port: Int, attempts: Int) -> Int32? {
+    for _ in 0..<attempts {
+        if let fd = connectTCP(host: host, port: port) { return fd }
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    return nil
+}
+
+private func connectTCP(host: String, port: Int) -> Int32? {
+    var hints = addrinfo()
+    hints.ai_family = AF_UNSPEC
+    hints.ai_socktype = SOCK_STREAM
+    var result: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(host, String(port), &hints, &result) == 0, let first = result else { return nil }
+    defer { freeaddrinfo(first) }
+    var cursor: UnsafeMutablePointer<addrinfo>? = first
+    while let info = cursor {
+        let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+        if fd >= 0 {
+            if connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 { return fd }
+            close(fd)
+        }
+        cursor = info.pointee.ai_next
+    }
+    return nil
+}

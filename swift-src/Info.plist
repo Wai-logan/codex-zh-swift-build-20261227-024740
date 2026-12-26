@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Codex 汉化助手</string>
+  <key>CFBundleDisplayName</key><string>Codex 汉化助手</string>
+  <key>CFBundleIdentifier</key><string>top.wai-sms.codex-zh.native</string>
+  <key>CFBundleVersion</key><string>3.0.0</string>
+  <key>CFBundleShortVersionString</key><string>3.0.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleExecutable</key><string>codex-zh</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSRequiresAquaSystemAppearance</key><false/>
+</dict>
+</plist>
