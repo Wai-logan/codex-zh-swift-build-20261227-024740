@@ -249,7 +249,7 @@ enum LaunchAgent {
         let directory = MacPaths.launchAgentURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let log = MacPaths.supportDirectory.appendingPathComponent("bridge.log").path
-        let safeExecutable = LaunchAgent.xmlEscape(executable)
+        let safeExecutable = BridgeManager.xmlEscape(executable)
         let plist = """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -258,8 +258,8 @@ enum LaunchAgent {
         <key>ProgramArguments</key><array><string>\(safeExecutable)</string><string>--worker</string></array>
         <key>RunAtLoad</key><true/>
         <key>KeepAlive</key><true/>
-        <key>StandardOutPath</key><string>\(LaunchAgent.xmlEscape(log))</string>
-        <key>StandardErrorPath</key><string>\(LaunchAgent.xmlEscape(log))</string>
+        <key>StandardOutPath</key><string>\(BridgeManager.xmlEscape(log))</string>
+        <key>StandardErrorPath</key><string>\(BridgeManager.xmlEscape(log))</string>
         </dict></plist>
         """
         try plist.write(to: MacPaths.launchAgentURL, atomically: true, encoding: .utf8)
@@ -363,7 +363,7 @@ enum BridgeManager {
         return result == 0
     }
 
-    private static func xmlEscape(_ text: String) -> String {
+    fileprivate static func xmlEscape(_ text: String) -> String {
         text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
