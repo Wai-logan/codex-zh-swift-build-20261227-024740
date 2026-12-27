@@ -86,9 +86,15 @@ enum BridgeRuntimeStore {
 // the system resolver and DNS-over-HTTPS so a stale/poisoned local DNS answer cannot strand
 // the no-proxy path.
 enum MacUpstreamResolver {
+    // Stable Cloudflare anycast addresses for ab.chatgpt.com. These are preferred when the
+    // local resolver is stale or hijacked on a Mac with no configured proxy.
+    private static let knownAddresses = ["104.18.32.47", "172.64.155.209"]
+
     static func resolve(_ host: String) -> [String] {
+        var known: [String] = []
         var system: [String] = []
         var doh: [String] = []
+        for address in knownAddresses { appendUsable(address, to: &known) }
         var hints = addrinfo()
         hints.ai_family = AF_INET
         hints.ai_socktype = SOCK_STREAM
@@ -109,23 +115,23 @@ enum MacUpstreamResolver {
             }
         }
         for endpoint in [
-            "https://dns.google/resolve?name=\(host)&type=A",
-            "https://cloudflare-dns.com/dns-query?name=\(host)&type=A"
+            "https://8.8.8.8/resolve?name=\(host)&type=A",
+            "https://1.1.1.1/dns-query?name=\(host)&type=A"
         ] {
             let result = SystemTool.run("/usr/bin/curl", [
                 "-fsSL", "--max-time", "4", "-H", "accept: application/dns-json", endpoint
             ], timeout: 7)
             guard result.success, let data = result.stdout.data(using: .utf8) else { continue }
-            let object = try? JSONSerialization.jsonObject(with: data)
-            guard let root = object as? [String: Any],
+            guard let object = try? JSONSerialization.jsonObject(with: data),
+                  let root = object as? [String: Any],
                   let answers = root["Answer"] as? [[String: Any]] else { continue }
             for item in answers {
                 if let address = item["data"] as? String { appendUsable(address, to: &doh) }
             }
         }
-        // Prefer independently queried public answers; append system DNS as a fallback.
+        // Prefer known/queried public answers; append system DNS only as a last resort.
         var merged: [String] = []
-        for address in doh + system where !merged.contains(address) { merged.append(address) }
+        for address in known + doh + system where !merged.contains(address) { merged.append(address) }
         return merged
     }
 
