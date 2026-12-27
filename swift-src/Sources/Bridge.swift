@@ -249,7 +249,7 @@ enum LaunchAgent {
         let directory = MacPaths.launchAgentURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let log = MacPaths.supportDirectory.appendingPathComponent("bridge.log").path
-        let safeExecutable = xmlEscape(executable)
+        let safeExecutable = LaunchAgent.xmlEscape(executable)
         let plist = """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -258,8 +258,8 @@ enum LaunchAgent {
         <key>ProgramArguments</key><array><string>\(safeExecutable)</string><string>--worker</string></array>
         <key>RunAtLoad</key><true/>
         <key>KeepAlive</key><true/>
-        <key>StandardOutPath</key><string>\(xmlEscape(log))</string>
-        <key>StandardErrorPath</key><string>\(xmlEscape(log))</string>
+        <key>StandardOutPath</key><string>\(LaunchAgent.xmlEscape(log))</string>
+        <key>StandardErrorPath</key><string>\(LaunchAgent.xmlEscape(log))</string>
         </dict></plist>
         """
         try plist.write(to: MacPaths.launchAgentURL, atomically: true, encoding: .utf8)
