@@ -82,7 +82,7 @@ func runBridgeWorker() {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(server, $0, &length) }
         }
         if client < 0 { continue }
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {
             handleProxyClient(client, state: state)
         }
     }
@@ -143,12 +143,12 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
     defer { close(internalFD) }
     let relayGroup = DispatchGroup()
     relayGroup.enter()
-    DispatchQueue.global(qos: .userInitiated).async {
+    Thread.detachNewThread {
         copyFD(client, internalFD)
         relayGroup.leave()
     }
     relayGroup.enter()
-    DispatchQueue.global(qos: .userInitiated).async {
+    Thread.detachNewThread {
         copyFD(internalFD, client)
         relayGroup.leave()
     }
@@ -178,8 +178,14 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
     let requestParts = firstLine.split(separator: " ").map(String.init)
     guard requestParts.count >= 3 else { return }
     let contentLength = headerValue(requestHead, "Content-Length").flatMap(Int.init) ?? 0
-    let requestBody = contentLength > 0
-        ? readExact(handle: serverOutput.fileHandleForReading, length: contentLength) : Data()
+    let transferEncoding = headerValue(requestHead, "Transfer-Encoding") ?? ""
+    let requestBody: Data
+    if transferEncoding.lowercased().contains("chunked") {
+        requestBody = readChunkedBody(handle: serverOutput.fileHandleForReading, limit: 16 * 1024 * 1024)
+    } else {
+        requestBody = contentLength > 0
+            ? readExact(handle: serverOutput.fileHandleForReading, length: contentLength) : Data()
+    }
     let rewrittenRequest = rewriteRequest(requestHead, bodyCount: requestBody.count)
     upstreamInput.fileHandleForWriting.write(Data(rewrittenRequest.utf8))
     if !requestBody.isEmpty { upstreamInput.fileHandleForWriting.write(requestBody) }
@@ -256,7 +262,7 @@ private final class LocalProxyRelay {
         self.listenFD = listener
         self.remoteFD = remote
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {
             var peerAddress = sockaddr_in()
             var peerLength = socklen_t(MemoryLayout<sockaddr_in>.size)
             let localClient = withUnsafeMutablePointer(to: &peerAddress) {
@@ -407,7 +413,7 @@ private func tunnelConnection(client: Int32, host: String, port: Int, state: Bri
     guard sendAll(client, Data("HTTP/1.1 200 Connection established\r\n\r\n".utf8)) else { return }
     let group = DispatchGroup()
     group.enter()
-    DispatchQueue.global(qos: .userInitiated).async {
+    Thread.detachNewThread {
         copyFD(client, remote)
         shutdown(remote, SHUT_WR)
         group.leave()
@@ -462,7 +468,7 @@ private func openTunnel(host: String, port: Int, state: BridgeState) -> Int32? {
 private func relay(_ first: Int32, _ second: Int32) {
     let group = DispatchGroup()
     group.enter()
-    DispatchQueue.global(qos: .userInitiated).async {
+    Thread.detachNewThread {
         copyFD(first, second)
         shutdown(second, SHUT_WR)
         group.leave()
@@ -578,7 +584,6 @@ private func rewriteResponse(_ data: Data, path: String) -> RewriteOutcome {
     var body = Data(data[range.upperBound...])
     let head = String(data: headData, encoding: .utf8) ?? ""
     var lines = head.components(separatedBy: "\r\n").filter { !$0.isEmpty }
-    let statusLine = lines.first ?? "HTTP/1.1 502 Bad Gateway"
     if let transfer = headerValue(head, "Transfer-Encoding"), transfer.lowercased().contains("chunked") {
         body = dechunk(body)
     }
@@ -603,7 +608,7 @@ private func rewriteResponse(_ data: Data, path: String) -> RewriteOutcome {
     lines.removeAll {
         let lower = $0.lowercased()
         return lower.hasPrefix("content-length:") || lower.hasPrefix("transfer-encoding:") ||
-            lower.hasPrefix("content-encoding:") || lower.hasPrefix("connection:")
+            (rewrote && lower.hasPrefix("content-encoding:")) || lower.hasPrefix("connection:")
     }
     lines.append("Content-Length: \(body.count)")
     lines.append("Connection: close")
@@ -677,6 +682,42 @@ private func readExact(handle: FileHandle, length: Int) -> Data {
         data.append(chunk)
     }
     return data
+}
+
+private func readChunkedBody(handle: FileHandle, limit: Int) -> Data {
+    var output = Data()
+    while true {
+        guard let line = readLine(handle: handle, limit: 8192) else { break }
+        let sizeText = line.split(separator: ";").first.map(String.init) ?? ""
+        guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces), radix: 16), size >= 0 else {
+            break
+        }
+        if size == 0 {
+            while let trailer = readLine(handle: handle, limit: 8192), !trailer.isEmpty { }
+            break
+        }
+        if output.count + size > limit { break }
+        let chunk = readExact(handle: handle, length: size)
+        output.append(chunk)
+        if chunk.count < size { break }
+        let ending = readExact(handle: handle, length: 2)
+        if ending.count < 2 { break }
+    }
+    return output
+}
+
+private func readLine(handle: FileHandle, limit: Int) -> String? {
+    var bytes = Data()
+    while bytes.count < limit {
+        let byte = handle.readData(ofLength: 1)
+        if byte.isEmpty { return bytes.isEmpty ? nil : String(data: bytes, encoding: .ascii) }
+        if byte[byte.startIndex] == 10 {
+            if bytes.last == 13 { bytes.removeLast() }
+            return String(data: bytes, encoding: .ascii)
+        }
+        bytes.append(byte)
+    }
+    return nil
 }
 
 private func readPipeText(_ handle: FileHandle) -> String {

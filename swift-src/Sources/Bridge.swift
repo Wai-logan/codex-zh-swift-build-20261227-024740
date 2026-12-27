@@ -280,14 +280,16 @@ enum MacCertificate {
         _ = SystemTool.run("/usr/bin/security", ["delete-certificate", "-c", "Codex-ZH Local Root", keychain])
         for url in [MacPaths.rootCertificateURL, MacPaths.leafCertificateURL, MacPaths.leafKeyURL,
                     MacPaths.supportDirectory.appendingPathComponent("leaf.cnf"),
-                    MacPaths.supportDirectory.appendingPathComponent("root.cnf")] {
+                    MacPaths.supportDirectory.appendingPathComponent("root.cnf"),
+                    MacPaths.supportDirectory.appendingPathComponent("root.srl")] {
             try? FileManager.default.removeItem(at: url)
         }
     }
 }
 
 enum SystemProxy {
-    static func capture() throws -> (services: [ProxyServiceState], upstreamHost: String, upstreamPort: Int) {
+    static func capture(replacingLocalBridge previous: BridgeState? = nil) throws
+        -> (services: [ProxyServiceState], upstreamHost: String, upstreamPort: Int) {
         let listed = SystemTool.run("/usr/sbin/networksetup", ["-listallnetworkservices"])
         guard listed.success else { throw AppError.message("无法读取网络服务：\(listed.stderr)") }
         var result: [ProxyServiceState] = []
@@ -303,12 +305,30 @@ enum SystemProxy {
             let webState = parseProxy(web)
             let secureState = parseProxy(secure)
             let autoState = parseAuto(auto)
-            let state = ProxyServiceState(
+            var state = ProxyServiceState(
                 service: service, webEnabled: webState.enabled, webServer: webState.server, webPort: webState.port,
                 secureEnabled: secureState.enabled, secureServer: secureState.server, securePort: secureState.port,
                 autoEnabled: autoState.enabled, autoURL: autoState.url,
                 socksEnabled: value(in: socks, key: "Enabled").lowercased() == "yes"
             )
+            if let previous = previous,
+               let original = previous.services.first(where: { $0.service == service }) {
+                // If this service still points at our worker, keep the pre-bridge state we
+                // remembered for it instead of mistaking 127.0.0.1:<workerPort> for an
+                // upstream proxy and creating a loop.
+                if webState.enabled && isLocalBridge(webState.server, webState.port, previous.port) {
+                    state.webEnabled = original.webEnabled
+                    state.webServer = original.webServer
+                    state.webPort = original.webPort
+                }
+                if secureState.enabled && isLocalBridge(secureState.server, secureState.port, previous.port) {
+                    state.secureEnabled = original.secureEnabled
+                    state.secureServer = original.secureServer
+                    state.securePort = original.securePort
+                }
+                state.autoEnabled = original.autoEnabled
+                state.autoURL = original.autoURL
+            }
             result.append(state)
             if state.webEnabled && !state.webServer.isEmpty {
                 upstreamHost = state.webServer
@@ -332,6 +352,10 @@ enum SystemProxy {
         return (result, upstreamHost, upstreamPort)
     }
 
+    private static func isLocalBridge(_ server: String, _ port: Int, _ workerPort: Int) -> Bool {
+        server == "127.0.0.1" && port == workerPort
+    }
+
     static func takeOver(_ state: BridgeState) throws {
         var script = ""
         for service in state.services {
@@ -350,36 +374,44 @@ enum SystemProxy {
         for service in state.services {
             let s = shellQuote(service.service)
             if service.webEnabled {
-                script += "/usr/sbin/networksetup -setwebproxy \(s) \(shellQuote(service.webServer)) \(service.webPort)\n"
-                script += "/usr/sbin/networksetup -setwebproxystate \(s) on\n"
+                script += "/usr/sbin/networksetup -setwebproxy \(s) \(shellQuote(service.webServer)) \(service.webPort) || true\n"
+                script += "/usr/sbin/networksetup -setwebproxystate \(s) on || true\n"
             } else {
                 if !service.webServer.isEmpty {
-                    script += "/usr/sbin/networksetup -setwebproxy \(s) \(shellQuote(service.webServer)) \(service.webPort)\n"
+                    script += "/usr/sbin/networksetup -setwebproxy \(s) \(shellQuote(service.webServer)) \(service.webPort) || true\n"
                 }
-                script += "/usr/sbin/networksetup -setwebproxystate \(s) off\n"
+                script += "/usr/sbin/networksetup -setwebproxystate \(s) off || true\n"
             }
             if service.secureEnabled {
-                script += "/usr/sbin/networksetup -setsecurewebproxy \(s) \(shellQuote(service.secureServer)) \(service.securePort)\n"
-                script += "/usr/sbin/networksetup -setsecurewebproxystate \(s) on\n"
+                script += "/usr/sbin/networksetup -setsecurewebproxy \(s) \(shellQuote(service.secureServer)) \(service.securePort) || true\n"
+                script += "/usr/sbin/networksetup -setsecurewebproxystate \(s) on || true\n"
             } else {
                 if !service.secureServer.isEmpty {
-                    script += "/usr/sbin/networksetup -setsecurewebproxy \(s) \(shellQuote(service.secureServer)) \(service.securePort)\n"
+                    script += "/usr/sbin/networksetup -setsecurewebproxy \(s) \(shellQuote(service.secureServer)) \(service.securePort) || true\n"
                 }
-                script += "/usr/sbin/networksetup -setsecurewebproxystate \(s) off\n"
+                script += "/usr/sbin/networksetup -setsecurewebproxystate \(s) off || true\n"
             }
             if !service.autoURL.isEmpty {
-                script += "/usr/sbin/networksetup -setautoproxyurl \(s) \(shellQuote(service.autoURL))\n"
+                script += "/usr/sbin/networksetup -setautoproxyurl \(s) \(shellQuote(service.autoURL)) || true\n"
             }
-            script += "/usr/sbin/networksetup -setautoproxystate \(s) \(service.autoEnabled ? "on" : "off")\n"
+            script += "/usr/sbin/networksetup -setautoproxystate \(s) \(service.autoEnabled ? "on" : "off") || true\n"
         }
         try SystemTool.runAdmin(script: script, name: "restore-proxy.sh")
     }
 
     static func isApplied(_ state: BridgeState) -> Bool {
-        guard let first = state.services.first else { return false }
-        let result = SystemTool.run("/usr/sbin/networksetup", ["-getsecurewebproxy", first.service]).stdout
+        guard !state.services.isEmpty else { return false }
+        return state.services.allSatisfy { serviceIsPointingToBridge($0.service, state: state) }
+    }
+
+    static func hasAnyApplied(_ state: BridgeState) -> Bool {
+        return state.services.contains { serviceIsPointingToBridge($0.service, state: state) }
+    }
+
+    private static func serviceIsPointingToBridge(_ service: String, state: BridgeState) -> Bool {
+        let result = SystemTool.run("/usr/sbin/networksetup", ["-getsecurewebproxy", service]).stdout
         let proxy = parseProxy(result)
-        return proxy.enabled && proxy.server == "127.0.0.1" && proxy.port == state.port
+        return proxy.enabled && isLocalBridge(proxy.server, proxy.port, state.port)
     }
 
     private static func parseProxy(_ text: String) -> (enabled: Bool, server: String, port: Int) {
@@ -460,7 +492,14 @@ enum BridgeManager {
     static func enable() throws {
         var state: BridgeState
         if let existing = BridgeStore.readState() {
+            let captured = try SystemProxy.capture(replacingLocalBridge: existing)
             state = existing
+            state.active = true
+            state.services = captured.services
+            state.upstreamHost = captured.upstreamHost
+            state.upstreamPort = captured.upstreamPort
+            state.upstreamAddresses = captured.upstreamPort == 0
+                ? MacUpstreamResolver.resolve("ab.chatgpt.com") : nil
         } else {
             let captured = try SystemProxy.capture()
             state = BridgeState(
@@ -501,7 +540,7 @@ enum BridgeManager {
     static func disable() throws {
         LaunchAgent.remove()
         guard let state = BridgeStore.readState() else { return }
-        if SystemProxy.isApplied(state) { try SystemProxy.restore(state) }
+        if SystemProxy.hasAnyApplied(state) { try SystemProxy.restore(state) }
         MacCertificate.remove()
         try? FileManager.default.removeItem(at: MacPaths.stateURL)
         try? FileManager.default.removeItem(at: MacPaths.runtimeStatsURL)
@@ -524,6 +563,11 @@ enum BridgeManager {
     }
 
     private static func freePort() -> Int {
+        // Prefer a stable non-ephemeral range so a reboot does not hand the remembered
+        // worker port to another application before the LaunchAgent starts.
+        for port in 19480...19580 where canBindLoopback(port) {
+            return port
+        }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return 9480 }
         defer { close(fd) }
@@ -537,6 +581,24 @@ enum BridgeManager {
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
         _ = withUnsafeMutablePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) } }
         return Int(UInt16(bigEndian: address.sin_port))
+    }
+
+    private static func canBindLoopback(_ port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(port).bigEndian
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        return withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        } == 0
     }
 
     static func probe(port: Int) -> Bool {

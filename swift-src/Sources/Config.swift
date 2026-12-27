@@ -62,11 +62,23 @@ enum CodexConfig {
 
     static func restore() throws {
         guard let old = try? String(contentsOf: MacPaths.configURL, encoding: .utf8) else { return }
-        let lines = old.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
-            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("localeOverride") &&
-                     !$0.trimmingCharacters(in: .whitespaces).hasPrefix("desktop.localeOverride") }
-        let output = lines.joined(separator: "\n").trimmingCharacters(in: .newlines) + "\n"
+        var kept: [String] = []
+        var inDesktop = false
+        var inSection = false
+        for raw in old.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                inSection = true
+                inDesktop = trimmed.replacingOccurrences(of: " ", with: "") == "[desktop]"
+                kept.append(raw)
+                continue
+            }
+            if inDesktop && trimmed.hasPrefix("localeOverride") { continue }
+            if !inSection && trimmed.hasPrefix("desktop.localeOverride") { continue }
+            kept.append(raw)
+        }
+        let output = kept.joined(separator: "\n").trimmingCharacters(in: .newlines) + "\n"
         if output != old { try writeAtomically(output, to: MacPaths.configURL) }
     }
 
