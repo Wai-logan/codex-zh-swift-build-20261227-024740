@@ -383,11 +383,35 @@ private struct RewriteOutcome {
     var rewrote: Bool
 }
 
+private func syntheticInitializeResponse() -> Data {
+    let layer: [String: Any] = [
+        "name": "72216192", "rule_id": "default", "id_type": "userID", "group_name": "default",
+        "value": ["enable_i18n": true, "locale_source": "IDE"],
+        "explicit_parameters": ["enable_i18n", "locale_source"], "is_user_in_experiment": false
+    ]
+    let payload: [String: Any] = [
+        "feature_gates": [String: Any](), "dynamic_configs": [String: Any](), "layer_configs": ["72216192": layer],
+        "param_stores": [String: Any](), "sdk_flags": [String: Any](), "time": Int(Date().timeIntervalSince1970),
+        "has_updates": true
+    ]
+    guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+        return Data("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    var output = Data(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n" +
+        "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n").utf8)
+    output.append(body)
+    return output
+}
+
 private func rewriteResponse(_ data: Data, path: String) -> RewriteOutcome {
+    let initialize = path.hasPrefix("/v1/initialize")
     guard let range = data.range(of: Data([13, 10, 13, 10])) else {
+        if initialize {
+            return RewriteOutcome(data: syntheticInitializeResponse(), initialize: true, rewrote: true)
+        }
         return RewriteOutcome(
             data: Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8),
-            initialize: path.hasPrefix("/v1/initialize"), rewrote: false
+            initialize: false, rewrote: false
         )
     }
     let headData = data[..<range.lowerBound]
@@ -398,7 +422,6 @@ private func rewriteResponse(_ data: Data, path: String) -> RewriteOutcome {
     if let transfer = headerValue(head, "Transfer-Encoding"), transfer.lowercased().contains("chunked") {
         body = dechunk(body)
     }
-    let initialize = path.hasPrefix("/v1/initialize")
     var rewrote = false
     if initialize, var json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
         var layers = json["layer_configs"] as? [String: Any] ?? [:]
@@ -413,6 +436,9 @@ private func rewriteResponse(_ data: Data, path: String) -> RewriteOutcome {
             body = changed
             rewrote = true
         }
+    }
+    if initialize && !rewrote {
+        return RewriteOutcome(data: syntheticInitializeResponse(), initialize: true, rewrote: true)
     }
     lines.removeAll {
         let lower = $0.lowercased()
