@@ -2,6 +2,24 @@ import Foundation
 import Darwin
 
 private let targetHost = "ab.chatgpt.com"
+private let bridgeLogLock = NSLock()
+
+private func bridgeLog(_ message: String) {
+    bridgeLogLock.lock()
+    defer { bridgeLogLock.unlock() }
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    let line = "[\(stamp)] \(message)\n"
+    let url = MacPaths.supportDirectory.appendingPathComponent("bridge-events.log")
+    try? FileManager.default.createDirectory(at: MacPaths.supportDirectory, withIntermediateDirectories: true)
+    if FileManager.default.fileExists(atPath: url.path),
+       let handle = try? FileHandle(forWritingTo: url) {
+        try? handle.seekToEnd()
+        try? handle.write(contentsOf: Data(line.utf8))
+        try? handle.close()
+    } else {
+        try? Data(line.utf8).write(to: url)
+    }
+}
 
 func runBridgeWorker() {
     signal(SIGPIPE, SIG_IGN)
@@ -21,9 +39,11 @@ func runBridgeWorker() {
         }
     }
     guard bound == 0, listen(server, 32) == 0 else {
+        bridgeLog("worker failed to bind port \(state.port)")
         close(server)
         return
     }
+    bridgeLog("worker listening on 127.0.0.1:\(state.port), upstream=\(state.upstreamHost):\(state.upstreamPort)")
     while true {
         var clientAddress = sockaddr_in()
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -76,8 +96,12 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
     server.standardInput = serverInput
     server.standardOutput = serverOutput
     server.standardError = serverError
-    do { try server.run() } catch { return }
+    do { try server.run() } catch {
+        bridgeLog("openssl s_server start failed: \(error)")
+        return
+    }
     guard let internalFD = connectWithRetry(host: "127.0.0.1", port: port, attempts: 80) else {
+        bridgeLog("could not connect to local openssl s_server on port \(port)")
         server.terminate()
         return
     }
@@ -100,7 +124,7 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
     let upstreamError = Pipe()
     upstream.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
     var upstreamArguments = [
-        "s_client", "-quiet", "-connect", "\(state.upstreamPort > 0 ? state.upstreamHost : targetHost):\(state.upstreamPort > 0 ? state.upstreamPort : 443)",
+        "s_client", "-quiet", "-connect", "\(targetHost):443",
         "-servername", targetHost, "-verify_return_error", "-CAfile", "/etc/ssl/cert.pem"
     ]
     if state.upstreamPort > 0 {
@@ -111,6 +135,7 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
     upstream.standardOutput = upstreamOutput
     upstream.standardError = upstreamError
     do { try upstream.run() } catch {
+        bridgeLog("openssl s_client start failed: \(error)")
         serverInput.fileHandleForWriting.closeFile()
         server.terminate()
         return
@@ -136,6 +161,7 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
 
     let upstreamData = upstreamOutput.fileHandleForReading.readDataToEndOfFile()
     let response = rewriteResponse(upstreamData, path: requestParts[1])
+    bridgeLog("relay path=\(requestParts[1]) upstreamBytes=\(upstreamData.count) responseBytes=\(response.count)")
     serverInput.fileHandleForWriting.write(response)
     serverInput.fileHandleForWriting.closeFile()
     upstreamInput.fileHandleForWriting.closeFile()
