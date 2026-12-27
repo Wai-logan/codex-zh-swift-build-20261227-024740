@@ -23,7 +23,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let applications = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Applications", isDirectory: true).path
         if bundle.hasPrefix("/Applications/") || bundle.hasPrefix(applications + "/") {
-            _ = SystemTool.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", bundle], timeout: 10)
+            DispatchQueue.global(qos: .utility).async {
+                _ = SystemTool.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", bundle], timeout: 10)
+            }
         }
     }
 

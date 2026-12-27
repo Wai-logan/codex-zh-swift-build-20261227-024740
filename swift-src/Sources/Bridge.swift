@@ -316,18 +316,24 @@ enum SystemProxy {
                 // If this service still points at our worker, keep the pre-bridge state we
                 // remembered for it instead of mistaking 127.0.0.1:<workerPort> for an
                 // upstream proxy and creating a loop.
-                if webState.enabled && isLocalBridge(webState.server, webState.port, previous.port) {
+                let webStillUsesBridge =
+                    webState.enabled && isLocalBridge(webState.server, webState.port, previous.port)
+                let secureStillUsesBridge =
+                    secureState.enabled && isLocalBridge(secureState.server, secureState.port, previous.port)
+                if webStillUsesBridge {
                     state.webEnabled = original.webEnabled
                     state.webServer = original.webServer
                     state.webPort = original.webPort
                 }
-                if secureState.enabled && isLocalBridge(secureState.server, secureState.port, previous.port) {
+                if secureStillUsesBridge {
                     state.secureEnabled = original.secureEnabled
                     state.secureServer = original.secureServer
                     state.securePort = original.securePort
                 }
-                state.autoEnabled = original.autoEnabled
-                state.autoURL = original.autoURL
+                if webStillUsesBridge || secureStillUsesBridge {
+                    state.autoEnabled = original.autoEnabled
+                    state.autoURL = original.autoURL
+                }
             }
             result.append(state)
             if state.webEnabled && !state.webServer.isEmpty {
@@ -401,11 +407,31 @@ enum SystemProxy {
 
     static func isApplied(_ state: BridgeState) -> Bool {
         guard !state.services.isEmpty else { return false }
-        return state.services.allSatisfy { serviceIsPointingToBridge($0.service, state: state) }
+        let existing = currentServiceNames()
+        let relevant = existing.isEmpty
+            ? state.services
+            : state.services.filter { existing.contains($0.service) }
+        return !relevant.isEmpty && relevant.allSatisfy { serviceIsPointingToBridge($0.service, state: state) }
     }
 
     static func hasAnyApplied(_ state: BridgeState) -> Bool {
-        return state.services.contains { serviceIsPointingToBridge($0.service, state: state) }
+        let existing = currentServiceNames()
+        return state.services.contains {
+            (existing.isEmpty || existing.contains($0.service)) &&
+                serviceIsPointingToBridge($0.service, state: state)
+        }
+    }
+
+    private static func currentServiceNames() -> Set<String> {
+        let listed = SystemTool.run("/usr/sbin/networksetup", ["-listallnetworkservices"]).stdout
+        var result = Set<String>()
+        for raw in listed.components(separatedBy: .newlines) {
+            let service = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !service.isEmpty && !service.hasPrefix("An asterisk") && !service.hasPrefix("*") {
+                result.insert(service)
+            }
+        }
+        return result
     }
 
     private static func serviceIsPointingToBridge(_ service: String, state: BridgeState) -> Bool {
@@ -530,7 +556,7 @@ enum BridgeManager {
             // Never leave macOS pointing at a dead loopback bridge when enabling fails
             // after the proxy settings were already changed.
             LaunchAgent.remove()
-            if proxyTaken || SystemProxy.isApplied(state) {
+            if proxyTaken || SystemProxy.hasAnyApplied(state) {
                 try? SystemProxy.restore(state)
             }
             throw error
