@@ -1,7 +1,7 @@
 import Foundation
 
 let appName = "Codex 汉化助手"
-let authorURL = URL(string: "https://www.wai-sms.top/desk")!
+let authorURL = URL(string: "https://wai-sms.top/desk")!
 
 struct InstallInfo: Equatable {
     var installed = false

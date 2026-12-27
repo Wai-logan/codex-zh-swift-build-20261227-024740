@@ -201,38 +201,52 @@ private func startUpstreamTLS(state: BridgeState) -> (process: Process, input: P
         // Last-resort normal resolver path. It remains safe because macOS does not rewrite hosts.
         if candidates.isEmpty { candidates.append(("\(targetHost):443", false)) }
     }
-    for candidate in candidates {
-        if !candidate.useProxy, candidate.connect != "\(targetHost):443" {
-            let host = String(candidate.connect.dropLast(4))
-            if let test = connectTCP(host: host, port: 443) {
-                close(test)
-            } else {
-                bridgeLog("direct upstream candidate unreachable: \(candidate.connect)")
-                continue
+    var index = 0
+    for refreshPass in 0...1 {
+        while index < candidates.count {
+            let candidate = candidates[index]
+            index += 1
+            if !candidate.useProxy, candidate.connect != "\(targetHost):443" {
+                let host = String(candidate.connect.dropLast(4))
+                if let test = connectTCP(host: host, port: 443) {
+                    close(test)
+                } else {
+                    bridgeLog("direct upstream candidate unreachable: \(candidate.connect)")
+                    continue
+                }
+            }
+            let process = Process()
+            let input = Pipe()
+            let output = Pipe()
+            let error = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+            var arguments = [
+                "s_client", "-quiet", "-connect", candidate.connect,
+                "-servername", targetHost, "-verify_return_error", "-CAfile", "/etc/ssl/cert.pem"
+            ]
+            if candidate.useProxy {
+                arguments += ["-proxy", "\(state.upstreamHost):\(state.upstreamPort)"]
+            }
+            process.arguments = arguments
+            process.standardInput = input
+            process.standardOutput = output
+            process.standardError = error
+            do {
+                try process.run()
+                bridgeLog("upstream s_client connect=\(candidate.connect) proxy=\(candidate.useProxy)")
+                return (process, input, output)
+            } catch {
+                bridgeLog("openssl s_client start failed connect=\(candidate.connect): \(error.localizedDescription)")
             }
         }
-        let process = Process()
-        let input = Pipe()
-        let output = Pipe()
-        let error = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
-        var arguments = [
-            "s_client", "-quiet", "-connect", candidate.connect,
-            "-servername", targetHost, "-verify_return_error", "-CAfile", "/etc/ssl/cert.pem"
-        ]
-        if candidate.useProxy {
-            arguments += ["-proxy", "\(state.upstreamHost):\(state.upstreamPort)"]
-        }
-        process.arguments = arguments
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = error
-        do {
-            try process.run()
-            bridgeLog("upstream s_client connect=\(candidate.connect) proxy=\(candidate.useProxy)")
-            return (process, input, output)
-        } catch {
-            bridgeLog("openssl s_client start failed connect=\(candidate.connect): \(error.localizedDescription)")
+        // Stored addresses may become stale. Refresh once through system DNS/DoH only
+        // after every saved candidate failed.
+        if state.upstreamPort > 0 || refreshPass == 1 { break }
+        for address in MacUpstreamResolver.resolve(targetHost) {
+            let connect = "\(address):443"
+            if !candidates.contains(where: { $0.connect == connect }) {
+                candidates.append((connect, false))
+            }
         }
     }
     return nil

@@ -306,11 +306,21 @@ enum SystemProxy {
             if service.webEnabled {
                 script += "/usr/sbin/networksetup -setwebproxy \(s) \(shellQuote(service.webServer)) \(service.webPort)\n"
                 script += "/usr/sbin/networksetup -setwebproxystate \(s) on\n"
-            } else { script += "/usr/sbin/networksetup -setwebproxystate \(s) off\n" }
+            } else {
+                if !service.webServer.isEmpty {
+                    script += "/usr/sbin/networksetup -setwebproxy \(s) \(shellQuote(service.webServer)) \(service.webPort)\n"
+                }
+                script += "/usr/sbin/networksetup -setwebproxystate \(s) off\n"
+            }
             if service.secureEnabled {
                 script += "/usr/sbin/networksetup -setsecurewebproxy \(s) \(shellQuote(service.secureServer)) \(service.securePort)\n"
                 script += "/usr/sbin/networksetup -setsecurewebproxystate \(s) on\n"
-            } else { script += "/usr/sbin/networksetup -setsecurewebproxystate \(s) off\n" }
+            } else {
+                if !service.secureServer.isEmpty {
+                    script += "/usr/sbin/networksetup -setsecurewebproxy \(s) \(shellQuote(service.secureServer)) \(service.securePort)\n"
+                }
+                script += "/usr/sbin/networksetup -setsecurewebproxystate \(s) off\n"
+            }
             if !service.autoURL.isEmpty {
                 script += "/usr/sbin/networksetup -setautoproxyurl \(s) \(shellQuote(service.autoURL))\n"
             }
@@ -417,13 +427,25 @@ enum BridgeManager {
         try MacCertificate.ensure()
         state.workerExecutable = try prepareExecutable()
         try BridgeStore.writeState(state)
-        try SystemProxy.takeOver(state)
-        try LaunchAgent.install(executable: state.workerExecutable)
-        let deadline = Date().addingTimeInterval(8)
-        while Date() < deadline && !probe(port: state.port) { Thread.sleep(forTimeInterval: 0.1) }
-        guard probe(port: state.port) else { throw AppError.message("后台桥接未能启动。") }
-        if MacDetector.detect().runningCount == 0 {
-            _ = CodexUiCache.invalidateStatsigCaches()
+        var proxyTaken = false
+        do {
+            try SystemProxy.takeOver(state)
+            proxyTaken = true
+            try LaunchAgent.install(executable: state.workerExecutable)
+            let deadline = Date().addingTimeInterval(8)
+            while Date() < deadline && !probe(port: state.port) { Thread.sleep(forTimeInterval: 0.1) }
+            guard probe(port: state.port) else { throw AppError.message("后台桥接未能启动。") }
+            if MacDetector.detect().runningCount == 0 {
+                _ = CodexUiCache.invalidateStatsigCaches()
+            }
+        } catch {
+            // Never leave macOS pointing at a dead loopback bridge when enabling fails
+            // after the proxy settings were already changed.
+            LaunchAgent.remove()
+            if proxyTaken || SystemProxy.isApplied(state) {
+                try? SystemProxy.restore(state)
+            }
+            throw error
         }
     }
 

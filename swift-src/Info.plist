@@ -5,8 +5,8 @@
   <key>CFBundleName</key><string>Codex 汉化助手</string>
   <key>CFBundleDisplayName</key><string>Codex 汉化助手</string>
   <key>CFBundleIdentifier</key><string>top.wai-sms.codex-zh.native</string>
-  <key>CFBundleVersion</key><string>3.1.1</string>
-  <key>CFBundleShortVersionString</key><string>3.1.1</string>
+  <key>CFBundleVersion</key><string>3.1.2</string>
+  <key>CFBundleShortVersionString</key><string>3.1.2</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>codex-zh</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
