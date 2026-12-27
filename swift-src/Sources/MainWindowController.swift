@@ -43,11 +43,20 @@ final class MainWindowController: NSWindowController {
     private let restartButton = NativeButton("重启 Codex", symbol: "power", primary: false)
     private let restoreButton = NativeButton("恢复默认", symbol: "arrow.uturn.backward", primary: false)
     private let applyButton = NativeButton("一键汉化", symbol: "bolt.fill", primary: true)
+    private let diagnoseButton = NSButton(title: "导出诊断", target: nil, action: nil)
     private var timer: Timer?
     private var current = InstallInfo()
     private var signature = ""
     private var busy = false
     private var polling = false
+    private var trafficMonitoring = false
+    private var trafficBaseline = 0
+    private var trafficStartedAt = Date()
+    private var trafficWarningShown = false
+    private var trafficDelivered = false
+    private var previousCodexRunning = false
+    private var stoppedRewritesBaseline = 0
+    private var lastHealthKey = ""
     private let previewMode = ProcessInfo.processInfo.environment["CODEX_ZH_MAC_PREVIEW"] == "1"
 
     init() {
@@ -142,7 +151,7 @@ final class MainWindowController: NSWindowController {
 
         let infoCard = CardView(frame: NSRect(x: 26, y: 74, width: 504, height: 114))
         root.addSubview(infoCard)
-        headline.frame = NSRect(x: 20, y: 67, width: 464, height: 28)
+        headline.frame = NSRect(x: 20, y: 67, width: 374, height: 28)
         headline.cell = VerticallyCenteredTextFieldCell(textCell: "")
         configure(headline.cell as? NSTextFieldCell, text: "", size: 15, color: ink, weight: .semibold)
         infoCard.addSubview(headline)
@@ -150,6 +159,18 @@ final class MainWindowController: NSWindowController {
         note.cell = VerticallyCenteredTextFieldCell(textCell: "")
         configure(note.cell as? NSTextFieldCell, text: "", size: 12.5, color: subInk)
         infoCard.addSubview(note)
+
+        diagnoseButton.frame = NSRect(x: 404, y: 67, width: 82, height: 28)
+        diagnoseButton.isBordered = false
+        diagnoseButton.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        diagnoseButton.contentTintColor = subInk
+        diagnoseButton.attributedTitle = NSAttributedString(string: "导出诊断", attributes: [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .medium), .foregroundColor: subInk
+        ])
+        diagnoseButton.alignment = .center
+        diagnoseButton.target = self
+        diagnoseButton.action = #selector(exportDiagnostics)
+        infoCard.addSubview(diagnoseButton)
 
         for button in [scanButton, restartButton, restoreButton, applyButton] {
             root.addSubview(button)
@@ -190,6 +211,34 @@ final class MainWindowController: NSWindowController {
         NSWorkspace.shared.open(authorURL)
     }
 
+    @objc private func exportDiagnostics() {
+        let panel = NSSavePanel()
+        panel.title = "导出 Codex-ZH 诊断报告"
+        panel.nameFieldStringValue = "Codex-ZH-诊断.txt"
+        panel.allowedFileTypes = ["txt"]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let report = CodexDiagnostics.build()
+            do {
+                try report.write(to: url, atomically: true, encoding: .utf8)
+                DispatchQueue.main.async {
+                    let alert = NSAlert()
+                    alert.messageText = "诊断报告已导出"
+                    alert.informativeText = url.path + "\n\n报告不包含登录凭据，可发给维护者定位问题。"
+                    alert.runModal()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "导出失败"
+                    alert.informativeText = error.localizedDescription
+                    alert.runModal()
+                }
+            }
+        }
+    }
+
     @objc private func scanClicked() { runAction(0) }
     @objc private func applyClicked() { runAction(1) }
     @objc private func restoreClicked() { runAction(2) }
@@ -224,6 +273,7 @@ final class MainWindowController: NSWindowController {
         polling = true
         DispatchQueue.global(qos: .userInitiated).async {
             let info = MacDetector.detect()
+            let bridge = BridgeManager.status()
             DispatchQueue.main.async {
                 self.polling = false
                 let newSignature = self.installationSignature(info)
@@ -233,7 +283,62 @@ final class MainWindowController: NSWindowController {
                 self.updateInstallLabel(info)
                 self.restartButton.isEnabled = info.installed && !self.busy
                 if changed { self.runAction(0) }
+                if !self.busy { self.monitorBridgeTraffic(bridge, running: info.runningCount > 0) }
             }
+        }
+    }
+
+    private func monitorBridgeTraffic(_ bridge: BridgeStatus, running: Bool) {
+        guard bridge.configured else {
+            lastHealthKey = ""
+            trafficMonitoring = false
+            trafficDelivered = false
+            trafficWarningShown = false
+            previousCodexRunning = running
+            return
+        }
+        if !bridge.healthy {
+            let key = "bad|\(bridge.problem)|\(bridge.rewrites)"
+            if key != lastHealthKey {
+                let problem = bridge.problem.isEmpty ? "本机桥接未完整生效。" : bridge.problem
+                setStatus("桥接失效", "macOS 中文桥接未完整生效",
+                          problem + "\n请点击“一键汉化”自动修复；仍无效可点信息卡右上角“导出诊断”。", 2)
+                lastHealthKey = key
+            }
+            trafficMonitoring = false
+            previousCodexRunning = running
+            stoppedRewritesBaseline = bridge.rewrites
+            return
+        }
+        lastHealthKey = ""
+        if !running {
+            stoppedRewritesBaseline = bridge.rewrites
+            trafficDelivered = false
+            trafficWarningShown = false
+            if !trafficMonitoring { previousCodexRunning = false }
+            return
+        }
+        if !previousCodexRunning && !trafficMonitoring && !trafficDelivered && !trafficWarningShown {
+            trafficMonitoring = true
+            trafficBaseline = stoppedRewritesBaseline
+            trafficStartedAt = Date()
+        }
+        previousCodexRunning = true
+        guard trafficMonitoring else { return }
+        if bridge.rewrites > trafficBaseline {
+            trafficMonitoring = false
+            trafficDelivered = true
+            trafficWarningShown = false
+            setStatus("中文已送达", "本次启动已收到中文开关",
+                      "本机桥接已改写 /v1/initialize，Codex 已获得 enable_i18n=true。\n若窗口仍为英文，请等待界面加载完成或导出诊断报告。", 1)
+            return
+        }
+        if Date().timeIntervalSince(trafficStartedAt) >= 10 {
+            trafficMonitoring = false
+            trafficWarningShown = true
+            let detail = bridge.lastError.isEmpty ? "" : "\n最近错误：\(bridge.lastError)"
+            setStatus("尚未生效", "Codex 尚未进入中文桥接",
+                      "桥接正在运行，但本次启动尚未收到新的 /v1/initialize 请求。\(detail)\n请完全退出 Codex 后点击“重启 Codex”；仍无效请导出诊断。", 2)
         }
     }
 
@@ -263,7 +368,8 @@ final class MainWindowController: NSWindowController {
 
         DispatchQueue.global(qos: .userInitiated).async {
             var errorText: String?
-            var restartWasRunning = false
+            var restartResult = MacRestartResult()
+            var rewritesBeforeRestart = 0
             do {
                 if mode == 1 {
                     try CodexConfig.apply(requestedLocale)
@@ -272,7 +378,8 @@ final class MainWindowController: NSWindowController {
                     try BridgeManager.disable()
                     try CodexConfig.restore()
                 } else if mode == 3 {
-                    restartWasRunning = try MacDetector.restart(restartInfo)
+                    rewritesBeforeRestart = BridgeManager.status().rewrites
+                    restartResult = try MacDetector.restart(restartInfo)
                 }
             } catch { errorText = error.localizedDescription }
             let info = MacDetector.detect()
@@ -297,14 +404,51 @@ final class MainWindowController: NSWindowController {
                     return
                 }
                 let chinese = (locale ?? "").lowercased().hasPrefix("zh")
+                if mode == 1 {
+                    self.trafficDelivered = false
+                    self.trafficWarningShown = false
+                    self.lastHealthKey = ""
+                    if info.runningCount == 0 && bridge.healthy {
+                        self.trafficMonitoring = true
+                        self.trafficBaseline = 0
+                        self.trafficStartedAt = Date()
+                        self.previousCodexRunning = false
+                    } else {
+                        self.trafficMonitoring = false
+                    }
+                } else if mode == 2 {
+                    self.trafficMonitoring = false
+                    self.trafficDelivered = false
+                    self.trafficWarningShown = false
+                    self.lastHealthKey = ""
+                } else if mode == 3 {
+                    self.trafficMonitoring = bridge.healthy
+                    self.trafficBaseline = rewritesBeforeRestart
+                    self.trafficStartedAt = Date()
+                    self.trafficDelivered = false
+                    self.trafficWarningShown = false
+                    self.previousCodexRunning = true
+                    self.lastHealthKey = ""
+                }
                 if mode == 3 {
-                    self.setStatus("已重启", restartWasRunning ? "Codex 已重启" : "Codex 已启动",
-                                   "窗口会在几秒内恢复，安装状态将自动刷新。", 1)
+                    var message = restartResult.wasRunning ? "已关闭并重新启动 Codex。" : "Codex 原本未运行，现已启动。"
+                    if restartResult.cacheReset {
+                        message += "\n已重建界面语言缓存，Codex 会重新获取中文开关。"
+                    } else if !restartResult.cacheError.isEmpty {
+                        message += "\n界面缓存未能移除：\(restartResult.cacheError)"
+                    }
+                    if bridge.healthy {
+                        message += "\n正在验证新的 /v1/initialize 请求，结果会在几秒内自动显示。"
+                    } else {
+                        message += "\n当前未检测到可用中文桥接；本次仅重启 Codex。"
+                    }
+                    self.setStatus("已重启", restartResult.wasRunning ? "Codex 已重启" : "Codex 已启动", message, 0)
                 } else if mode == 2 {
                     self.setStatus("已恢复", "已恢复原代理与默认语言", "本地证书和登录启动项已移除，其他配置保持不变。", 0)
                 } else if mode == 1 {
                     self.setStatus("已汉化", "中文资源开关已启用" + (chinese ? "：" + self.localeName(locale ?? "") : ""),
-                                   "完全退出并重新打开 Codex 后加载中文界面。桥接会随登录自动启动。", 1)
+                                   "点击“重启 Codex”后会重建语言缓存并获取中文开关；无系统代理时直接使用保存的上游 IP。桥接会随登录自动启动。",
+                                   bridge.healthy ? 1 : 2)
                 } else if chinese && bridge.healthy {
                     self.setStatus("已汉化", "当前已启用：" + self.localeName(locale ?? ""),
                                    "本机桥接正常（端口 \(bridge.port)），Codex 更新后仍保持中文。", 1)

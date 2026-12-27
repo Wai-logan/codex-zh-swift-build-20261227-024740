@@ -12,6 +12,13 @@ struct InstallInfo: Equatable {
     var hasChinesePack = false
 }
 
+struct MacRestartResult {
+    var wasRunning = false
+    var cacheReset = false
+    var cacheBackupPaths: [String] = []
+    var cacheError = ""
+}
+
 struct CommandResult {
     var status: Int32
     var stdout: String
@@ -73,6 +80,7 @@ enum MacPaths {
     static let home = FileManager.default.homeDirectoryForCurrentUser
     static let supportDirectory = home.appendingPathComponent("Library/Application Support/Codex-ZH", isDirectory: true)
     static let stateURL = supportDirectory.appendingPathComponent("bridge-state.json")
+    static let runtimeStatsURL = supportDirectory.appendingPathComponent("bridge-stats.json")
     static let installPreferenceURL = supportDirectory.appendingPathComponent("installation.txt")
     static let rootCertificateURL = supportDirectory.appendingPathComponent("root.pem")
     static let leafCertificateURL = supportDirectory.appendingPathComponent("leaf.pem")
@@ -87,6 +95,59 @@ enum MacPaths {
     }
 
     static var configURL: URL { codexHome.appendingPathComponent("config.toml") }
+}
+
+// Codex keeps Statsig layer results in Chromium IndexedDB. A cache written before the
+// bridge existed can retain enable_i18n=false even when the next response enables it.
+// Rename the UI cache while Codex is closed so the next launch asks /v1/initialize again.
+enum CodexUiCache {
+    static func invalidateStatsigCaches() -> (backups: [String], errors: [String]) {
+        let fileManager = FileManager.default
+        let appSupport = MacPaths.home.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let roots = [
+            appSupport.appendingPathComponent("Codex", isDirectory: true),
+            appSupport.appendingPathComponent("ChatGPT", isDirectory: true),
+            appSupport.appendingPathComponent("Codex Desktop", isDirectory: true),
+            appSupport.appendingPathComponent("OpenAI", isDirectory: true)
+        ]
+        var candidates: [URL] = []
+        for root in roots where fileManager.fileExists(atPath: root.path) {
+            findIndexedDb(under: root, depth: 6, into: &candidates)
+        }
+        var backups: [String] = []
+        var errors: [String] = []
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
+        let stamp = formatter.string(from: Date())
+        for (index, source) in candidates.enumerated() {
+            let name = "IndexedDB.codexzh-backup-\(stamp)-\(index)"
+            let destination = source.deletingLastPathComponent().appendingPathComponent(name)
+            if fileManager.fileExists(atPath: destination.path) { continue }
+            do {
+                try fileManager.moveItem(at: source, to: destination)
+                backups.append(destination.path)
+            } catch {
+                errors.append("\(source.path): \(error.localizedDescription)")
+            }
+        }
+        return (backups, errors)
+    }
+
+    private static func findIndexedDb(under directory: URL, depth: Int, into result: inout [URL]) {
+        guard depth >= 0 else { return }
+        if directory.lastPathComponent == "IndexedDB" {
+            if !result.contains(directory) { result.append(directory) }
+            return
+        }
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { return }
+        for child in children {
+            let isDirectory = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDirectory { findIndexedDb(under: child, depth: depth - 1, into: &result) }
+        }
+    }
 }
 
 enum MacDetector {
@@ -202,9 +263,11 @@ enum MacDetector {
         return value
     }
 
-    static func restart(_ info: InstallInfo) throws -> Bool {
+    static func restart(_ info: InstallInfo) throws -> MacRestartResult {
         guard info.installed else { throw AppError.message("未检测到可重启的 Codex。") }
         let pids = runningPIDs(for: info)
+        var result = MacRestartResult()
+        result.wasRunning = !pids.isEmpty
         if !pids.isEmpty {
             _ = SystemTool.run("/bin/kill", ["-TERM"] + pids.map(String.init))
             if !waitUntilStopped(info, timeout: 4) {
@@ -214,9 +277,15 @@ enum MacDetector {
             }
             Thread.sleep(forTimeInterval: 0.5)
         }
+        if BridgeStore.readState() != nil {
+            let cache = CodexUiCache.invalidateStatsigCaches()
+            result.cacheBackupPaths = cache.backups
+            result.cacheReset = !cache.backups.isEmpty
+            result.cacheError = cache.errors.joined(separator: "\n")
+        }
         let opened = SystemTool.run("/usr/bin/open", ["-na", info.appPath])
         guard opened.success else { throw AppError.message(opened.stderr) }
-        return !pids.isEmpty
+        return result
     }
 
     private static func waitUntilStopped(_ info: InstallInfo, timeout: TimeInterval) -> Bool {

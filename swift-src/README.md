@@ -8,6 +8,14 @@ This version uses only macOS system frameworks and command-line tools:
 - `security` for login-keychain trust
 - `networksetup` for HTTP/HTTPS system proxy configuration
 - `launchctl` and a user LaunchAgent for login startup
+- system DNS and DNS-over-HTTPS resolution for no-proxy upstream connections
+- `/v1/initialize` rewrite verification and runtime diagnostics
+
+When no existing HTTP proxy is configured, the tool still takes over the macOS
+system proxy to point Codex at the loopback worker. The worker obtains the real
+`ab.chatgpt.com` IPv4 addresses before using them, preserving the original SNI and
+certificate verification. Restarting Codex also moves stale Chromium IndexedDB
+cache aside so the Statsig language layer is fetched again.
 
 It does not bundle .NET, Avalonia, Skia, or a custom runtime.
 

@@ -19,6 +19,7 @@ struct BridgeState: Codable {
     var port: Int
     var upstreamHost: String
     var upstreamPort: Int
+    var upstreamAddresses: [String]?
     var services: [ProxyServiceState]
     var workerExecutable: String
 }
@@ -30,7 +31,21 @@ struct BridgeStatus {
     var proxyApplied = false
     var port = 0
     var problem = ""
-    var healthy: Bool { configured && running && certificateTrusted && proxyApplied }
+    var rewrites = 0
+    var initializeRequests = 0
+    var lastError = ""
+    var startedAt = ""
+    var healthy: Bool { configured && running && certificateTrusted && proxyApplied && lastError.isEmpty }
+}
+
+struct BridgeRuntimeStats: Codable {
+    var startedAt = ""
+    var port = 0
+    var initializeRequests = 0
+    var rewrites = 0
+    var rewriteFailures = 0
+    var lastPath = ""
+    var lastError = ""
 }
 
 enum BridgeStore {
@@ -47,6 +62,86 @@ enum BridgeStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(state).write(to: MacPaths.stateURL, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: MacPaths.stateURL.path)
+    }
+}
+
+enum BridgeRuntimeStore {
+    static func read() -> BridgeRuntimeStats? {
+        guard let data = try? Data(contentsOf: MacPaths.runtimeStatsURL) else { return nil }
+        return try? JSONDecoder().decode(BridgeRuntimeStats.self, from: data)
+    }
+
+    static func write(_ stats: BridgeRuntimeStats) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(stats) else { return }
+        try? FileManager.default.createDirectory(at: MacPaths.supportDirectory, withIntermediateDirectories: true)
+        try? data.write(to: MacPaths.runtimeStatsURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: MacPaths.runtimeStatsURL.path)
+    }
+}
+
+// The macOS worker normally uses the user's existing HTTP proxy. When there is no proxy,
+// it must leave the system untouched and connect directly to ab.chatgpt.com. Resolve both
+// the system resolver and DNS-over-HTTPS so a stale/poisoned local DNS answer cannot strand
+// the no-proxy path.
+enum MacUpstreamResolver {
+    static func resolve(_ host: String) -> [String] {
+        var system: [String] = []
+        var doh: [String] = []
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var answer: UnsafeMutablePointer<addrinfo>?
+        if getaddrinfo(host, "443", &hints, &answer) == 0, let first = answer {
+            defer { freeaddrinfo(first) }
+            var cursor: UnsafeMutablePointer<addrinfo>? = first
+            while let info = cursor {
+                var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(info.pointee.ai_addr, info.pointee.ai_addrlen,
+                               &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let address = buffer.withUnsafeBufferPointer { pointer in
+                        String(cString: pointer.baseAddress!)
+                    }
+                    appendUsable(address, to: &system)
+                }
+                cursor = info.pointee.ai_next
+            }
+        }
+        for endpoint in [
+            "https://dns.google/resolve?name=\(host)&type=A",
+            "https://cloudflare-dns.com/dns-query?name=\(host)&type=A"
+        ] {
+            let result = SystemTool.run("/usr/bin/curl", [
+                "-fsSL", "--max-time", "4", "-H", "accept: application/dns-json", endpoint
+            ], timeout: 7)
+            guard result.success, let data = result.stdout.data(using: .utf8) else { continue }
+            let object = try? JSONSerialization.jsonObject(with: data)
+            guard let root = object as? [String: Any],
+                  let answers = root["Answer"] as? [[String: Any]] else { continue }
+            for item in answers {
+                if let address = item["data"] as? String { appendUsable(address, to: &doh) }
+            }
+        }
+        // Prefer independently queried public answers; append system DNS as a fallback.
+        var merged: [String] = []
+        for address in doh + system where !merged.contains(address) { merged.append(address) }
+        return merged
+    }
+
+    static func isUsableIPv4(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false).compactMap { Int($0) }
+        guard parts.count == 4, parts.allSatisfy({ $0 >= 0 && $0 <= 255 }) else { return false }
+        if parts[0] == 0 || parts[0] == 10 || parts[0] == 127 || parts[0] >= 224 { return false }
+        if parts[0] == 169 && parts[1] == 254 { return false }
+        if parts[0] == 172 && parts[1] >= 16 && parts[1] <= 31 { return false }
+        if parts[0] == 192 && parts[1] == 168 { return false }
+        return true
+    }
+
+    private static func appendUsable(_ address: String, to list: inout [String]) {
+        guard isUsableIPv4(address), !list.contains(address) else { return }
+        list.append(address)
     }
 }
 
@@ -284,9 +379,16 @@ enum BridgeManager {
         value.certificateTrusted = MacCertificate.isTrusted()
         value.running = probe(port: state.port)
         value.proxyApplied = SystemProxy.isApplied(state)
+        if let stats = BridgeRuntimeStore.read() {
+            value.rewrites = stats.rewrites
+            value.initializeRequests = stats.initializeRequests
+            value.lastError = stats.lastError
+            value.startedAt = stats.startedAt
+        }
         if !value.certificateTrusted { value.problem = "本地根证书尚未受信任" }
         else if !value.running { value.problem = "后台桥接未运行，请重新点击“一键汉化”" }
         else if !value.proxyApplied { value.problem = "macOS 系统代理未指向本机桥接" }
+        else if !value.lastError.isEmpty { value.problem = value.lastError }
         return value
     }
 
@@ -298,8 +400,13 @@ enum BridgeManager {
             let captured = try SystemProxy.capture()
             state = BridgeState(
                 active: true, port: freePort(), upstreamHost: captured.upstreamHost, upstreamPort: captured.upstreamPort,
+                upstreamAddresses: captured.upstreamPort == 0
+                    ? MacUpstreamResolver.resolve("ab.chatgpt.com") : nil,
                 services: captured.services, workerExecutable: ""
             )
+        }
+        if state.upstreamPort == 0 && (state.upstreamAddresses ?? []).isEmpty {
+            state.upstreamAddresses = MacUpstreamResolver.resolve("ab.chatgpt.com")
         }
         try MacCertificate.ensure()
         state.workerExecutable = try prepareExecutable()
@@ -309,6 +416,9 @@ enum BridgeManager {
         let deadline = Date().addingTimeInterval(8)
         while Date() < deadline && !probe(port: state.port) { Thread.sleep(forTimeInterval: 0.1) }
         guard probe(port: state.port) else { throw AppError.message("后台桥接未能启动。") }
+        if MacDetector.detect().runningCount == 0 {
+            _ = CodexUiCache.invalidateStatsigCaches()
+        }
     }
 
     static func disable() throws {
@@ -317,6 +427,7 @@ enum BridgeManager {
         if SystemProxy.isApplied(state) { try SystemProxy.restore(state) }
         MacCertificate.remove()
         try? FileManager.default.removeItem(at: MacPaths.stateURL)
+        try? FileManager.default.removeItem(at: MacPaths.runtimeStatsURL)
     }
 
     private static func prepareExecutable() throws -> String {

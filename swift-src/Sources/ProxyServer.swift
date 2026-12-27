@@ -3,6 +3,8 @@ import Darwin
 
 private let targetHost = "ab.chatgpt.com"
 private let bridgeLogLock = NSLock()
+private let runtimeStatsLock = NSLock()
+private var currentRuntimeStats = BridgeRuntimeStats()
 
 private func bridgeLog(_ message: String) {
     bridgeLogLock.lock()
@@ -21,9 +23,38 @@ private func bridgeLog(_ message: String) {
     }
 }
 
+private func resetRuntimeStats(port: Int) {
+    runtimeStatsLock.lock()
+    defer { runtimeStatsLock.unlock() }
+    currentRuntimeStats = BridgeRuntimeStats(
+        startedAt: ISO8601DateFormatter().string(from: Date()),
+        port: port, initializeRequests: 0, rewrites: 0, rewriteFailures: 0,
+        lastPath: "", lastError: ""
+    )
+    BridgeRuntimeStore.write(currentRuntimeStats)
+}
+
+private func recordBridgeRequest(path: String, initialize: Bool, rewrote: Bool) {
+    runtimeStatsLock.lock()
+    defer { runtimeStatsLock.unlock() }
+    if initialize {
+        currentRuntimeStats.initializeRequests += 1
+        currentRuntimeStats.lastPath = path
+        if rewrote {
+            currentRuntimeStats.rewrites += 1
+            currentRuntimeStats.lastError = ""
+        } else {
+            currentRuntimeStats.rewriteFailures += 1
+            currentRuntimeStats.lastError = "上游响应未包含可改写的 Statsig JSON"
+        }
+    }
+    BridgeRuntimeStore.write(currentRuntimeStats)
+}
+
 func runBridgeWorker() {
     signal(SIGPIPE, SIG_IGN)
     guard let state = BridgeStore.readState() else { return }
+    resetRuntimeStats(port: state.port)
     let server = socket(AF_INET, SOCK_STREAM, 0)
     guard server >= 0 else { return }
     var yes: Int32 = 1
@@ -43,7 +74,7 @@ func runBridgeWorker() {
         close(server)
         return
     }
-    bridgeLog("worker listening on 127.0.0.1:\(state.port), upstream=\(state.upstreamHost):\(state.upstreamPort)")
+    bridgeLog("worker listening on 127.0.0.1:\(state.port), upstream=\(state.upstreamHost):\(state.upstreamPort), savedAddresses=\((state.upstreamAddresses ?? []).joined(separator: ","))")
     while true {
         var clientAddress = sockaddr_in()
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -118,28 +149,15 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
         relayGroup.leave()
     }
 
-    let upstream = Process()
-    let upstreamInput = Pipe()
-    let upstreamOutput = Pipe()
-    let upstreamError = Pipe()
-    upstream.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
-    var upstreamArguments = [
-        "s_client", "-quiet", "-connect", "\(targetHost):443",
-        "-servername", targetHost, "-verify_return_error", "-CAfile", "/etc/ssl/cert.pem"
-    ]
-    if state.upstreamPort > 0 {
-        upstreamArguments += ["-proxy", "\(state.upstreamHost):\(state.upstreamPort)"]
-    }
-    upstream.arguments = upstreamArguments
-    upstream.standardInput = upstreamInput
-    upstream.standardOutput = upstreamOutput
-    upstream.standardError = upstreamError
-    do { try upstream.run() } catch {
-        bridgeLog("openssl s_client start failed: \(error)")
+    guard let started = startUpstreamTLS(state: state) else {
+        bridgeLog("openssl s_client start failed for all upstream candidates")
         serverInput.fileHandleForWriting.closeFile()
         server.terminate()
         return
     }
+    let upstream = started.process
+    let upstreamInput = started.input
+    let upstreamOutput = started.output
 
     defer {
         serverInput.fileHandleForWriting.closeFile()
@@ -160,12 +178,64 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
     if !requestBody.isEmpty { upstreamInput.fileHandleForWriting.write(requestBody) }
 
     let upstreamData = upstreamOutput.fileHandleForReading.readDataToEndOfFile()
-    let response = rewriteResponse(upstreamData, path: requestParts[1])
-    bridgeLog("relay path=\(requestParts[1]) upstreamBytes=\(upstreamData.count) responseBytes=\(response.count)")
-    serverInput.fileHandleForWriting.write(response)
+    let rewritten = rewriteResponse(upstreamData, path: requestParts[1])
+    let cleanPath = requestParts[1].components(separatedBy: "?").first ?? requestParts[1]
+    recordBridgeRequest(path: cleanPath, initialize: rewritten.initialize, rewrote: rewritten.rewrote)
+    bridgeLog("relay path=\(cleanPath) upstreamBytes=\(upstreamData.count) responseBytes=\(rewritten.data.count) initialize=\(rewritten.initialize) rewrote=\(rewritten.rewrote)")
+    serverInput.fileHandleForWriting.write(rewritten.data)
     serverInput.fileHandleForWriting.closeFile()
     upstreamInput.fileHandleForWriting.closeFile()
     _ = relayGroup.wait(timeout: .now() + 3)
+}
+
+private func startUpstreamTLS(state: BridgeState) -> (process: Process, input: Pipe, output: Pipe)? {
+    var candidates: [(connect: String, useProxy: Bool)] = []
+    if state.upstreamPort > 0 && !state.upstreamHost.isEmpty {
+        candidates.append(("\(targetHost):443", true))
+    } else {
+        var addresses = (state.upstreamAddresses ?? []).filter { MacUpstreamResolver.isUsableIPv4($0) }
+        if addresses.isEmpty { addresses = MacUpstreamResolver.resolve(targetHost) }
+        for address in addresses where !candidates.contains(where: { $0.connect == "\(address):443" }) {
+            candidates.append(("\(address):443", false))
+        }
+        // Last-resort normal resolver path. It remains safe because macOS does not rewrite hosts.
+        if candidates.isEmpty { candidates.append(("\(targetHost):443", false)) }
+    }
+    for candidate in candidates {
+        if !candidate.useProxy, candidate.connect != "\(targetHost):443" {
+            let host = String(candidate.connect.dropLast(4))
+            if let test = connectTCP(host: host, port: 443) {
+                close(test)
+            } else {
+                bridgeLog("direct upstream candidate unreachable: \(candidate.connect)")
+                continue
+            }
+        }
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        let error = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        var arguments = [
+            "s_client", "-quiet", "-connect", candidate.connect,
+            "-servername", targetHost, "-verify_return_error", "-CAfile", "/etc/ssl/cert.pem"
+        ]
+        if candidate.useProxy {
+            arguments += ["-proxy", "\(state.upstreamHost):\(state.upstreamPort)"]
+        }
+        process.arguments = arguments
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = error
+        do {
+            try process.run()
+            bridgeLog("upstream s_client connect=\(candidate.connect) proxy=\(candidate.useProxy)")
+            return (process, input, output)
+        } catch {
+            bridgeLog("openssl s_client start failed connect=\(candidate.connect): \(error.localizedDescription)")
+        }
+    }
+    return nil
 }
 
 private func tunnelConnection(client: Int32, host: String, port: Int, state: BridgeState) {
@@ -307,9 +377,18 @@ private func rewriteRequest(_ head: String, bodyCount: Int) -> String {
     return lines.joined(separator: "\r\n") + "\r\n\r\n"
 }
 
-private func rewriteResponse(_ data: Data, path: String) -> Data {
+private struct RewriteOutcome {
+    var data: Data
+    var initialize: Bool
+    var rewrote: Bool
+}
+
+private func rewriteResponse(_ data: Data, path: String) -> RewriteOutcome {
     guard let range = data.range(of: Data([13, 10, 13, 10])) else {
-        return Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        return RewriteOutcome(
+            data: Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8),
+            initialize: path.hasPrefix("/v1/initialize"), rewrote: false
+        )
     }
     let headData = data[..<range.lowerBound]
     var body = Data(data[range.upperBound...])
@@ -319,7 +398,9 @@ private func rewriteResponse(_ data: Data, path: String) -> Data {
     if let transfer = headerValue(head, "Transfer-Encoding"), transfer.lowercased().contains("chunked") {
         body = dechunk(body)
     }
-    if path.hasPrefix("/v1/initialize"), var json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+    let initialize = path.hasPrefix("/v1/initialize")
+    var rewrote = false
+    if initialize, var json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
         var layers = json["layer_configs"] as? [String: Any] ?? [:]
         layers["72216192"] = [
             "name": "72216192", "rule_id": "default", "id_type": "userID", "group_name": "default",
@@ -328,7 +409,10 @@ private func rewriteResponse(_ data: Data, path: String) -> Data {
         ]
         json["layer_configs"] = layers
         json["has_updates"] = true
-        if let changed = try? JSONSerialization.data(withJSONObject: json) { body = changed }
+        if let changed = try? JSONSerialization.data(withJSONObject: json) {
+            body = changed
+            rewrote = true
+        }
     }
     lines.removeAll {
         let lower = $0.lowercased()
@@ -339,7 +423,7 @@ private func rewriteResponse(_ data: Data, path: String) -> Data {
     lines.append("Connection: close")
     var output = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
     output.append(body)
-    return output
+    return RewriteOutcome(data: output, initialize: initialize, rewrote: rewrote)
 }
 
 private func headerValue(_ head: String, _ name: String) -> String? {
