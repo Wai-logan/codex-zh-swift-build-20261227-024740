@@ -43,7 +43,7 @@ private func handleProxyClient(_ client: Int32, state: BridgeState) {
           let first = head.components(separatedBy: "\r\n").first else { return }
     let parts = first.split(separator: " ").map(String.init)
     guard parts.count >= 2 else { return }
-    if parts[0].upperCased() == "CONNECT" {
+    if parts[0].uppercased() == "CONNECT" {
         let authority = parts[1]
         guard let colon = authority.lastIndex(of: ":"), let port = Int(authority[authority.index(after: colon)...]) else { return }
         let host = String(authority[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
@@ -170,8 +170,12 @@ private func handlePlainHTTP(client: Int32, head: String, state: BridgeState) {
     }
     guard let first = head.components(separatedBy: "\r\n").first else { return }
     let parts = first.split(separator: " ").map(String.init)
-    guard parts.count >= 3, let url = URL(string: parts[1]), let host = url.host, let port = url.port ?? (url.scheme == "https" ? 443 : 80),
-          let remote = connectTCP(host: host, port: port) else {
+    guard parts.count >= 3, let url = URL(string: parts[1]), let host = url.host else {
+        _ = sendAll(client, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
+        return
+    }
+    let port = url.port ?? (url.scheme == "https" ? 443 : 80)
+    guard let remote = connectTCP(host: host, port: port) else {
         _ = sendAll(client, Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
         return
     }
