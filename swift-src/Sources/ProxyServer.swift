@@ -119,8 +119,10 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
     let serverOutput = Pipe()
     let serverError = Pipe()
     server.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+    // macOS /usr/bin/openssl is LibreSSL, where s_server -accept takes only a port number
+    // (passing "127.0.0.1:<port>" fails to parse). Process lifetime is bounded by defer below.
     server.arguments = [
-        "s_server", "-quiet", "-accept", "127.0.0.1:\(port)",
+        "s_server", "-quiet", "-accept", "\(port)",
         "-cert", MacPaths.leafCertificateURL.path, "-key", MacPaths.leafKeyURL.path,
         "-no_ticket", "-naccept", "1"
     ]
@@ -131,9 +133,11 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
         bridgeLog("openssl s_server start failed: \(error)")
         return
     }
-    guard let internalFD = connectWithRetry(host: "127.0.0.1", port: port, attempts: 80) else {
-        bridgeLog("could not connect to local openssl s_server on port \(port)")
-        server.terminate()
+    guard let internalFD = connectWithRetry(host: "127.0.0.1", port: port, attempts: 80, process: server) else {
+        if server.isRunning { server.terminate() }
+        server.waitUntilExit()
+        let stderrText = readPipeText(serverError.fileHandleForReading)
+        bridgeLog("could not connect to local openssl s_server on port \(port)\(stderrText.isEmpty ? "" : ": \(stderrText)")")
         return
     }
     defer { close(internalFD) }
@@ -152,18 +156,21 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
     guard let started = startUpstreamTLS(state: state) else {
         bridgeLog("openssl s_client start failed for all upstream candidates")
         serverInput.fileHandleForWriting.closeFile()
-        server.terminate()
+        if server.isRunning { server.terminate() }
         return
     }
     let upstream = started.process
     let upstreamInput = started.input
     let upstreamOutput = started.output
+    let upstreamError = started.error
+    let proxyRelay = started.proxyRelay
 
     defer {
         serverInput.fileHandleForWriting.closeFile()
         upstreamInput.fileHandleForWriting.closeFile()
         if upstream.isRunning { upstream.terminate() }
         if server.isRunning { server.terminate() }
+        proxyRelay?.cancel()
     }
 
     guard let requestHead = readHTTPHead(handle: serverOutput.fileHandleForReading, limit: 131_072),
@@ -172,12 +179,29 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
     guard requestParts.count >= 3 else { return }
     let contentLength = headerValue(requestHead, "Content-Length").flatMap(Int.init) ?? 0
     let requestBody = contentLength > 0
-        ? serverOutput.fileHandleForReading.readData(ofLength: contentLength) : Data()
+        ? readExact(handle: serverOutput.fileHandleForReading, length: contentLength) : Data()
     let rewrittenRequest = rewriteRequest(requestHead, bodyCount: requestBody.count)
     upstreamInput.fileHandleForWriting.write(Data(rewrittenRequest.utf8))
     if !requestBody.isEmpty { upstreamInput.fileHandleForWriting.write(requestBody) }
 
+    let upstreamWatchdog = DispatchWorkItem {
+        if upstream.isRunning {
+            bridgeLog("upstream s_client timed out after 20s; terminating")
+            upstream.terminate()
+        }
+        proxyRelay?.cancel()
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20, execute: upstreamWatchdog)
     let upstreamData = upstreamOutput.fileHandleForReading.readDataToEndOfFile()
+    upstreamWatchdog.cancel()
+    if upstreamData.isEmpty {
+        if upstream.isRunning { upstream.terminate() }
+        upstream.waitUntilExit()
+        let stderrText = readPipeText(upstreamError.fileHandleForReading)
+        if !stderrText.isEmpty {
+            bridgeLog("upstream s_client returned empty response: \(stderrText)")
+        }
+    }
     let rewritten = rewriteResponse(upstreamData, path: requestParts[1])
     let cleanPath = requestParts[1].components(separatedBy: "?").first ?? requestParts[1]
     recordBridgeRequest(path: cleanPath, initialize: rewritten.initialize, rewrote: rewritten.rewrote)
@@ -188,30 +212,156 @@ private func handleLocalizedTarget(client: Int32, state: BridgeState) {
     _ = relayGroup.wait(timeout: .now() + 3)
 }
 
-private func startUpstreamTLS(state: BridgeState) -> (process: Process, input: Pipe, output: Pipe)? {
-    var candidates: [(connect: String, useProxy: Bool)] = []
-    if state.upstreamPort > 0 && !state.upstreamHost.isEmpty {
-        candidates.append(("\(targetHost):443", true))
-    } else {
-        var addresses = (state.upstreamAddresses ?? []).filter { MacUpstreamResolver.isUsableIPv4($0) }
-        if addresses.isEmpty { addresses = MacUpstreamResolver.resolve(targetHost) }
-        for address in addresses where !candidates.contains(where: { $0.connect == "\(address):443" }) {
-            candidates.append(("\(address):443", false))
+private final class LocalProxyRelay {
+    let port: Int
+    private let listenFD: Int32
+    private let remoteFD: Int32
+    private let lock = NSLock()
+    private var listenClosed = false
+    private var remoteClosed = false
+
+    init?(state: BridgeState, targetHost: String, targetPort: Int) {
+        guard let remote = openTunnel(host: targetHost, port: targetPort, state: state) else {
+            return nil
         }
-        // Last-resort normal resolver path. It remains safe because macOS does not rewrite hosts.
-        if candidates.isEmpty { candidates.append(("\(targetHost):443", false)) }
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        guard listener >= 0 else {
+            close(remote)
+            return nil
+        }
+        var yes: Int32 = 1
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(listener, 1) == 0 else {
+            close(listener)
+            close(remote)
+            return nil
+        }
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(listener, $0, &length)
+            }
+        }
+        self.port = Int(UInt16(bigEndian: address.sin_port))
+        self.listenFD = listener
+        self.remoteFD = remote
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var peerAddress = sockaddr_in()
+            var peerLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let localClient = withUnsafeMutablePointer(to: &peerAddress) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    accept(self.listenFD, $0, &peerLength)
+                }
+            }
+            self.closeListen()
+            if localClient >= 0 {
+                relay(localClient, self.remoteFD)
+                close(localClient)
+            }
+            self.closeRemote()
+        }
     }
+
+    func cancel() {
+        closeListen()
+        closeRemote()
+    }
+
+    private func closeListen() {
+        lock.lock()
+        let shouldClose = !listenClosed
+        listenClosed = true
+        lock.unlock()
+        if shouldClose {
+            shutdown(listenFD, SHUT_RDWR)
+            close(listenFD)
+        }
+    }
+
+    private func closeRemote() {
+        lock.lock()
+        let shouldClose = !remoteClosed
+        remoteClosed = true
+        lock.unlock()
+        if shouldClose {
+            shutdown(remoteFD, SHUT_RDWR)
+            close(remoteFD)
+        }
+    }
+}
+
+private struct UpstreamTLSConnection {
+    let process: Process
+    let input: Pipe
+    let output: Pipe
+    let error: Pipe
+    let proxyRelay: LocalProxyRelay?
+}
+
+private func startUpstreamTLS(state: BridgeState) -> UpstreamTLSConnection? {
+    // macOS /usr/bin/openssl is LibreSSL, which does not support `s_client -proxy`.
+    // When an upstream HTTP proxy is configured, open the CONNECT tunnel ourselves and
+    // feed it to `s_client` through a one-shot loopback socket so SNI and TLS cert
+    // verification still run cleanly against ab.chatgpt.com.
+    if state.upstreamPort > 0 && !state.upstreamHost.isEmpty {
+        guard let proxyRelay = LocalProxyRelay(state: state, targetHost: targetHost, targetPort: 443) else {
+            bridgeLog("upstream HTTP proxy tunnel failed: \(state.upstreamHost):\(state.upstreamPort)")
+            return nil
+        }
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        let error = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        process.arguments = [
+            "s_client", "-quiet", "-connect", "127.0.0.1:\(proxyRelay.port)",
+            "-servername", targetHost, "-verify_return_error", "-CAfile", "/etc/ssl/cert.pem"
+        ]
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = error
+        do {
+            try process.run()
+            bridgeLog("upstream s_client connect=127.0.0.1:\(proxyRelay.port) viaProxy=\(state.upstreamHost):\(state.upstreamPort)")
+            return UpstreamTLSConnection(process: process, input: input, output: output, error: error, proxyRelay: proxyRelay)
+        } catch {
+            proxyRelay.cancel()
+            bridgeLog("openssl s_client start failed via proxy: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    var candidates: [String] = []
+    var addresses = (state.upstreamAddresses ?? []).filter { MacUpstreamResolver.isUsableIPv4($0) }
+    if addresses.isEmpty { addresses = MacUpstreamResolver.resolve(targetHost) }
+    for address in addresses where !candidates.contains("\(address):443") {
+        candidates.append("\(address):443")
+    }
+    // Last-resort normal resolver path. It remains safe because macOS does not rewrite hosts.
+    if candidates.isEmpty { candidates.append("\(targetHost):443") }
+
     var index = 0
     for refreshPass in 0...1 {
         while index < candidates.count {
-            let candidate = candidates[index]
+            let connect = candidates[index]
             index += 1
-            if !candidate.useProxy, candidate.connect != "\(targetHost):443" {
-                let host = String(candidate.connect.dropLast(4))
+            if connect != "\(targetHost):443" {
+                let host = String(connect.dropLast(4))
                 if let test = connectTCP(host: host, port: 443) {
                     close(test)
                 } else {
-                    bridgeLog("direct upstream candidate unreachable: \(candidate.connect)")
+                    bridgeLog("direct upstream candidate unreachable: \(connect)")
                     continue
                 }
             }
@@ -220,32 +370,28 @@ private func startUpstreamTLS(state: BridgeState) -> (process: Process, input: P
             let output = Pipe()
             let error = Pipe()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
-            var arguments = [
-                "s_client", "-quiet", "-connect", candidate.connect,
+            process.arguments = [
+                "s_client", "-quiet", "-connect", connect,
                 "-servername", targetHost, "-verify_return_error", "-CAfile", "/etc/ssl/cert.pem"
             ]
-            if candidate.useProxy {
-                arguments += ["-proxy", "\(state.upstreamHost):\(state.upstreamPort)"]
-            }
-            process.arguments = arguments
             process.standardInput = input
             process.standardOutput = output
             process.standardError = error
             do {
                 try process.run()
-                bridgeLog("upstream s_client connect=\(candidate.connect) proxy=\(candidate.useProxy)")
-                return (process, input, output)
+                bridgeLog("upstream s_client connect=\(connect) proxy=false")
+                return UpstreamTLSConnection(process: process, input: input, output: output, error: error, proxyRelay: nil)
             } catch {
-                bridgeLog("openssl s_client start failed connect=\(candidate.connect): \(error.localizedDescription)")
+                bridgeLog("openssl s_client start failed connect=\(connect): \(error.localizedDescription)")
             }
         }
         // Stored addresses may become stale. Refresh once through system DNS/DoH only
         // after every saved candidate failed.
-        if state.upstreamPort > 0 || refreshPass == 1 { break }
+        if refreshPass == 1 { break }
         for address in MacUpstreamResolver.resolve(targetHost) {
             let connect = "\(address):443"
-            if !candidates.contains(where: { $0.connect == connect }) {
-                candidates.append((connect, false))
+            if !candidates.contains(connect) {
+                candidates.append(connect)
             }
         }
     }
@@ -522,8 +668,29 @@ private func temporaryPort() -> Int {
     return Int(UInt16(bigEndian: address.sin_port))
 }
 
-private func connectWithRetry(host: String, port: Int, attempts: Int) -> Int32? {
+private func readExact(handle: FileHandle, length: Int) -> Data {
+    var data = Data()
+    data.reserveCapacity(length)
+    while data.count < length {
+        let chunk = handle.readData(ofLength: length - data.count)
+        if chunk.isEmpty { break }
+        data.append(chunk)
+    }
+    return data
+}
+
+private func readPipeText(_ handle: FileHandle) -> String {
+    let data = handle.readDataToEndOfFile()
+    guard !data.isEmpty else { return "" }
+    return (String(data: data, encoding: .utf8) ?? "")
+        .replacingOccurrences(of: "\r\n", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private func connectWithRetry(host: String, port: Int, attempts: Int, process: Process? = nil) -> Int32? {
     for _ in 0..<attempts {
+        if let process = process, !process.isRunning { return nil }
         if let fd = connectTCP(host: host, port: port) { return fd }
         Thread.sleep(forTimeInterval: 0.02)
     }

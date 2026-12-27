@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 clear
-echo "Codex-ZH macOS 3.1.2"
+echo "Codex-ZH macOS 3.1.3"
 echo "正在编译 Apple Silicon 与 Intel 两个版本…"
 echo
 

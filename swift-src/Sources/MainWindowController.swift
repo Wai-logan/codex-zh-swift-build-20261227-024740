@@ -390,7 +390,7 @@ final class MainWindowController: NSWindowController {
                 self.current = info
                 self.signature = self.installationSignature(info)
                 self.updateInstallLabel(info)
-                self.setButtons(true)
+                self.setButtons(true, bridge: bridge, locale: locale)
                 if let message = errorText {
                     let title = mode == 1 ? "汉化未完成" : mode == 2 ? "恢复未完成" : mode == 3 ? "重启未完成" : "检测未完成"
                     self.setStatus("操作失败", title, message, 2)
@@ -465,15 +465,16 @@ final class MainWindowController: NSWindowController {
         }
     }
 
-    private func setButtons(_ enabled: Bool) {
+    private func setButtons(_ enabled: Bool, bridge: BridgeStatus? = nil, locale: String? = nil) {
         scanButton.isEnabled = enabled
         languagePopup.isEnabled = enabled
         applyButton.isEnabled = enabled && current.installed
         restartButton.isEnabled = enabled && current.installed
         if !enabled { restoreButton.isEnabled = false }
         else {
-            let locale = CodexConfig.readLocale() ?? ""
-            restoreButton.isEnabled = locale.lowercased().hasPrefix("zh") || BridgeManager.status().configured
+            let currentLocale = locale ?? CodexConfig.readLocale() ?? ""
+            let configured = bridge?.configured ?? (BridgeStore.readState() != nil)
+            restoreButton.isEnabled = currentLocale.lowercased().hasPrefix("zh") || configured
         }
     }
 
@@ -533,26 +534,53 @@ final class MainWindowController: NSWindowController {
 }
 
 final class NativeButton: NSButton {
+    private let primary: Bool
+    private let labelTitle: String
+
     init(_ title: String, symbol: String, primary: Bool) {
+        self.primary = primary
+        self.labelTitle = title
         super.init(frame: .zero)
         isBordered = false
         wantsLayer = true
         layer?.cornerRadius = 9
         layer?.borderWidth = 1
-        layer?.backgroundColor = (primary ? greenColor : NSColor(srgbRed: 0.075, green: 0.122, blue: 0.184, alpha: 1)).cgColor
-        layer?.borderColor = (primary ? NSColor(srgbRed: 0.294, green: 0.902, blue: 0.733, alpha: 1) : cardLine).cgColor
         image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
         imagePosition = .imageLeading
         imageHugsTitle = true
-        contentTintColor = primary ? NSColor(srgbRed: 0.027, green: 0.071, blue: 0.106, alpha: 1) : ink
-        attributedTitle = NSAttributedString(string: title, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: primary ? .semibold : .regular),
-            .foregroundColor: primary ? NSColor(srgbRed: 0.027, green: 0.071, blue: 0.106, alpha: 1) : ink
-        ])
         alignment = .center
+        applyVisualState()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override var isEnabled: Bool {
+        didSet { applyVisualState() }
+    }
+
+    private func applyVisualState() {
+        let enabled = isEnabled
+        alphaValue = enabled ? 1.0 : 0.42
+        let background: NSColor
+        let border: NSColor
+        let foreground: NSColor
+        if primary {
+            background = enabled ? greenColor : NSColor(srgbRed: 0.14, green: 0.24, blue: 0.26, alpha: 1)
+            border = enabled ? NSColor(srgbRed: 0.294, green: 0.902, blue: 0.733, alpha: 1) : cardLine
+            foreground = enabled ? NSColor(srgbRed: 0.027, green: 0.071, blue: 0.106, alpha: 1) : mutedInk
+        } else {
+            background = NSColor(srgbRed: 0.075, green: 0.122, blue: 0.184, alpha: 1)
+            border = cardLine
+            foreground = enabled ? ink : mutedInk
+        }
+        layer?.backgroundColor = background.cgColor
+        layer?.borderColor = border.cgColor
+        contentTintColor = foreground
+        attributedTitle = NSAttributedString(string: labelTitle, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: primary ? .semibold : .regular),
+            .foregroundColor: foreground
+        ])
+    }
 }
 
 private func configure(_ cell: NSTextFieldCell?, text: String, size: CGFloat, color: NSColor,

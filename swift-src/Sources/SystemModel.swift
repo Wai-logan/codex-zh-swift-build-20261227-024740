@@ -37,16 +37,35 @@ enum SystemTool {
         process.standardError = error
         do {
             try process.run()
+            var outData = Data()
+            var errData = Data()
+            let readGroup = DispatchGroup()
+            readGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                outData = output.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+            readGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                errData = error.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
             let deadline = Date().addingTimeInterval(timeout)
             while process.isRunning && Date() < deadline {
                 Thread.sleep(forTimeInterval: 0.05)
             }
             if process.isRunning {
                 process.terminate()
+                let terminateDeadline = Date().addingTimeInterval(1)
+                while process.isRunning && Date() < terminateDeadline {
+                    Thread.sleep(forTimeInterval: 0.03)
+                }
+                _ = readGroup.wait(timeout: .now() + 2)
                 return CommandResult(status: -1, stdout: "", stderr: "命令执行超时")
             }
-            let out = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            let err = String(data: error.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            _ = readGroup.wait(timeout: .now() + 2)
+            let out = String(data: outData, encoding: .utf8) ?? ""
+            let err = String(data: errData, encoding: .utf8) ?? ""
             return CommandResult(status: process.terminationStatus, stdout: out, stderr: err)
         } catch {
             return CommandResult(status: -1, stdout: "", stderr: error.localizedDescription)

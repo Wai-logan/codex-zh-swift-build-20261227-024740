@@ -33,7 +33,7 @@ build_arch() {
   local stage="$BUILD/dmg-$label"
   rm -rf "$stage"
   mkdir -p "$stage"
-  cp -R "$app" "$stage/"
+  cp -R "$app" "$stage/Codex 汉化助手.app"
   ln -s /Applications "$stage/Applications"
   local dmg="$OUT/$name.dmg"
   rm -f "$dmg"

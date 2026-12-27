@@ -155,7 +155,9 @@ enum MacCertificate {
     static func ensure() throws {
         if FileManager.default.fileExists(atPath: MacPaths.leafCertificateURL.path),
            FileManager.default.fileExists(atPath: MacPaths.leafKeyURL.path),
-           isTrusted() { return }
+           isTrusted(),
+           isLeafCertificateValid() { return }
+        remove()
         try FileManager.default.createDirectory(at: MacPaths.supportDirectory, withIntermediateDirectories: true)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: MacPaths.supportDirectory.path)
 
@@ -200,10 +202,12 @@ enum MacCertificate {
             "-out", leafCSR.path, "-config", leafConfig.path
         ])
         guard csr.success else { throw AppError.message("生成站点证书请求失败：\(csr.stderr)") }
+        // macOS 10.15+ (Apple HT210176) rejects TLS leaf certificates whose validity exceeds
+        // 825 days even when signed by a user-trusted local root CA.
         let leaf = SystemTool.run("/usr/bin/openssl", [
             "x509", "-req", "-in", leafCSR.path, "-CA", MacPaths.rootCertificateURL.path,
             "-CAkey", rootKey.path, "-CAcreateserial", "-out", MacPaths.leafCertificateURL.path,
-            "-days", "1825", "-sha256", "-extfile", leafConfig.path, "-extensions", "v3_leaf"
+            "-days", "800", "-sha256", "-extfile", leafConfig.path, "-extensions", "v3_leaf"
         ])
         guard leaf.success else { throw AppError.message("签发站点证书失败：\(leaf.stderr)") }
         try? FileManager.default.removeItem(at: rootKey)
@@ -224,6 +228,48 @@ enum MacCertificate {
             "find-certificate", "-c", "Codex-ZH Local Root", keychain
         ])
         return result.success && result.stdout.contains("Codex-ZH Local Root")
+    }
+
+    static func isLeafCertificateValid() -> Bool {
+        guard FileManager.default.fileExists(atPath: MacPaths.leafCertificateURL.path) else { return false }
+        let result = SystemTool.run("/usr/bin/openssl", [
+            "x509", "-in", MacPaths.leafCertificateURL.path, "-noout", "-startdate", "-enddate"
+        ])
+        guard result.success else { return false }
+        var notBefore: Date?
+        var notAfter: Date?
+        for line in result.stdout.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("notBefore=") {
+                notBefore = parseOpenSSLDate(String(trimmed.dropFirst("notBefore=".count)))
+            } else if trimmed.hasPrefix("notAfter=") {
+                notAfter = parseOpenSSLDate(String(trimmed.dropFirst("notAfter=".count)))
+            }
+        }
+        guard let start = notBefore, let end = notAfter else { return false }
+        let now = Date()
+        let validitySeconds = end.timeIntervalSince(start)
+        let maxAppleValidity: TimeInterval = 825 * 24 * 60 * 60
+        let renewThreshold: TimeInterval = 30 * 24 * 60 * 60
+        return start <= now.addingTimeInterval(300) &&
+            end.timeIntervalSince(now) > renewThreshold &&
+            validitySeconds > 0 &&
+            validitySeconds <= maxAppleValidity
+    }
+
+    private static func parseOpenSSLDate(_ raw: String) -> Date? {
+        let normalized = raw
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .joined(separator: " ")
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        for format in ["MMM d HH:mm:ss yyyy zzz", "MMM d HH:mm:ss yyyy"] {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: normalized) { return date }
+        }
+        return nil
     }
 
     static func remove() {
@@ -392,7 +438,9 @@ enum BridgeManager {
         guard let state = BridgeStore.readState() else { return value }
         value.configured = true
         value.port = state.port
-        value.certificateTrusted = MacCertificate.isTrusted()
+        let rootTrusted = MacCertificate.isTrusted()
+        let leafValid = MacCertificate.isLeafCertificateValid()
+        value.certificateTrusted = rootTrusted && leafValid
         value.running = probe(port: state.port)
         value.proxyApplied = SystemProxy.isApplied(state)
         if let stats = BridgeRuntimeStore.read() {
@@ -401,7 +449,8 @@ enum BridgeManager {
             value.lastError = stats.lastError
             value.startedAt = stats.startedAt
         }
-        if !value.certificateTrusted { value.problem = "本地根证书尚未受信任" }
+        if !rootTrusted { value.problem = "本地根证书尚未受信任" }
+        else if !leafValid { value.problem = "本地站点证书有效期超过 macOS 限制或即将过期，请重新点击“一键汉化”自动更新" }
         else if !value.running { value.problem = "后台桥接未运行，请重新点击“一键汉化”" }
         else if !value.proxyApplied { value.problem = "macOS 系统代理未指向本机桥接" }
         else if !value.lastError.isEmpty { value.problem = value.lastError }
@@ -468,6 +517,7 @@ enum BridgeManager {
         let destination = programs.appendingPathComponent("Codex 汉化助手.app")
         if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
         try FileManager.default.copyItem(at: URL(fileURLWithPath: app), to: destination)
+        _ = SystemTool.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", destination.path], timeout: 10)
         let suffix = String(current[range.upperBound...])
         return destination.appendingPathComponent("Contents").appendingPathComponent("MacOS")
             .appendingPathComponent(URL(fileURLWithPath: suffix).lastPathComponent).path
